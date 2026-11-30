@@ -1,0 +1,10 @@
+{
+  "module": "github.com/sagernet/gomobile",
+  "version": "v0.1.11",
+  "module_sum": "h1:niMQAspvuThup5eRZQpsGcbM76zAvnsGr7RUIpnQMDQ=",
+  "patch": "gomobile.patch",
+  "patch_sha256": "86efa59d7f950f3bcff7d2e17a05aad19664a58f1c08e1f26ba5c5a3dc3647f8",
+  "modified_files": [
+    "internal/mobileinit/ctx_android.go"
+  ]
+}

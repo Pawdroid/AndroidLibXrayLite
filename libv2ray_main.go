@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	mobasset "github.com/sagernet/gomobile/asset"
 	coreapplog "github.com/xtls/xray-core/app/log"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	corefilesystem "github.com/xtls/xray-core/common/platform/filesystem"
@@ -18,7 +20,9 @@ import (
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
-	mobasset "golang.org/x/mobile/asset"
+	// Keep x/mobile's Android stdout/stderr-to-GoLog initialization. Asset access
+	// must use sagernet above, whose JVM Context is populated by our Seq binding.
+	_ "golang.org/x/mobile/asset"
 )
 
 // Constants for environment variables
@@ -37,7 +41,18 @@ type CoreController struct {
 	statsManager    corestats.Manager
 	coreMutex       sync.Mutex
 	coreInstance    *core.Instance
-	IsRunning       bool
+	isRunning       atomic.Bool
+}
+
+// GetIsRunning preserves the Java property getter without waiting for coreMutex:
+// status queries can also arrive from a callback while start/stop holds that lock.
+func (x *CoreController) GetIsRunning() bool {
+	return x.isRunning.Load()
+}
+
+// SetIsRunning preserves the existing gomobile setter and its status-only meaning.
+func (x *CoreController) SetIsRunning(running bool) {
+	x.isRunning.Store(running)
 }
 
 // CoreCallbackHandler defines interface for receiving callbacks and notifications from the core service
@@ -60,9 +75,19 @@ func setEnvVariable(key, value string) {
 	}
 }
 
-// InitCoreEnv initializes environment variables and file system handlers for the core
-// It sets up asset path, certificate path, XUDP base key and customizes the file reader
-// to support Android asset system
+// Register the reader before any exported native entry point can run. Replacing
+// it in InitCoreEnv races with another core or measurement loading its assets.
+func init() {
+	corefilesystem.NewFileReader = func(path string) (io.ReadCloser, error) {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			_, file := filepath.Split(path)
+			return mobasset.Open(file)
+		}
+		return os.Open(path)
+	}
+}
+
+// InitCoreEnv sets the asset path, certificate path and XUDP base key.
 func InitCoreEnv(envPath string, key string) {
 	// Set asset/cert paths
 	if len(envPath) > 0 {
@@ -73,15 +98,6 @@ func InitCoreEnv(envPath string, key string) {
 	// Set XUDP encryption key
 	if len(key) > 0 {
 		setEnvVariable(xudpBaseKey, key)
-	}
-
-	// Custom file reader with path validation
-	corefilesystem.NewFileReader = func(path string) (io.ReadCloser, error) {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			_, file := filepath.Split(path)
-			return mobasset.Open(file)
-		}
-		return os.Open(path)
 	}
 }
 
@@ -113,7 +129,7 @@ func (x *CoreController) StartLoop(configContent string, tunFd int32) (err error
 	x.coreMutex.Lock()
 	defer x.coreMutex.Unlock()
 
-	if x.IsRunning {
+	if x.isRunning.Load() {
 		log.Println("Core is already running")
 		return nil
 	}
@@ -127,7 +143,7 @@ func (x *CoreController) StopLoop() error {
 	x.coreMutex.Lock()
 	defer x.coreMutex.Unlock()
 
-	if x.IsRunning {
+	if x.isRunning.Load() {
 		x.doShutdown()
 		x.CallbackHandler.Shutdown()
 		x.CallbackHandler.OnEmitStatus(0, "Core stopped")
@@ -156,7 +172,7 @@ func (x *CoreController) doShutdown() {
 		}
 		x.coreInstance = nil
 	}
-	x.IsRunning = false
+	x.isRunning.Store(false)
 	x.statsManager = nil
 }
 
@@ -175,7 +191,7 @@ func (x *CoreController) doStartLoop(configContent string) error {
 	x.statsManager = x.coreInstance.GetFeature(corestats.ManagerType()).(corestats.Manager)
 
 	log.Println("starting core...")
-	x.IsRunning = true
+	x.isRunning.Store(true)
 	if err := x.coreInstance.Start(); err != nil {
 		// Close whatever did start (listeners, goroutines); the next start would overwrite
 		// coreInstance and leak it.

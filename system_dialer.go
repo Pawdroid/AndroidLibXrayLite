@@ -58,7 +58,7 @@ func newRunningInstance(config *core.Config) (*core.Instance, error) {
 	if err == nil {
 		systemDialerOwner = inst
 	}
-	// core.New points the dialer at the new instance before it can fail, so reinstall either way.
+	// Publish the owner only after core.New finishes; the previous override stays live during it.
 	installSystemDialerLocked(inst)
 	return inst, err
 }
@@ -115,7 +115,7 @@ func installSystemDialerLocked(candidate *core.Instance) {
 		dnsClient, _ = systemDialerBase.GetFeature(dns.ClientType()).(dns.Client)
 		obm, _ = systemDialerBase.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	}
-	internet.InitSystemDialer(&scopedDNSClient{base: dnsClient}, &scopedOutboundManager{base: obm})
+	internet.OverrideSystemDialer(&scopedDNSClient{base: dnsClient}, &scopedOutboundManager{base: obm})
 }
 
 // scopeDialerProxies rewrites each outbound's sockopt.dialerProxy into scope, so the system

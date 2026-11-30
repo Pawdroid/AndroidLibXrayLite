@@ -6,9 +6,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
+	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -17,6 +21,48 @@ type stubCallbackHandler struct{}
 func (stubCallbackHandler) Startup() int                 { return 0 }
 func (stubCallbackHandler) Shutdown() int                { return 0 }
 func (stubCallbackHandler) OnEmitStatus(int, string) int { return 0 }
+
+// The Android notification polls stats on its own coroutine while another thread stops or
+// restarts the core. Run with -race: a nil check alone cannot protect the manager from StopLoop.
+func TestTrafficStatsConcurrentWithCoreRestart(t *testing.T) {
+	controller := NewCoreController(stubCallbackHandler{})
+	const config = `{"log":{"loglevel":"none"},"stats":{},"outbounds":[{"protocol":"freedom","tag":"direct"}]}`
+	if err := controller.StartLoop(config, 0); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					controller.QueryAllOutboundTrafficStats()
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(done)
+		readers.Wait()
+		controller.StopLoop()
+	}()
+	for i := 0; i < 100; i++ {
+		if err := controller.StopLoop(); err != nil {
+			t.Fatal(err)
+		}
+		if got := controller.QueryAllOutboundTrafficStats(); got != "" {
+			t.Fatalf("stopped core returned stats: %q", got)
+		}
+		if err := controller.StartLoop(config, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func startTestCore(t *testing.T, config string) *CoreController {
 	t.Helper()
@@ -103,7 +149,7 @@ func TestStartLoopClosesInstanceWhenStartFails(t *testing.T) {
 		controller.StopLoop()
 		t.Fatal("expected start to fail on the occupied port")
 	}
-	if controller.IsRunning {
+	if controller.GetIsRunning() {
 		t.Fatal("controller reports running after a failed start")
 	}
 
@@ -205,8 +251,8 @@ func TestMeasureOutboundDelayHonorsPinnedServerHosts(t *testing.T) {
 // A batch test runs many measurements at once next to the running core; each must resolve its own
 // dialerProxy hops and pinned server address, never another measurement's.
 //
-// Under -race this reports xray-core's own unsynchronized InitSystemDialer globals (written by
-// every core.New while other instances dial); the original code reports the same race.
+// Run under -race to cover publication of the process-wide DNS/outbound snapshot while another
+// measurement uses it. Each measurement must retain its own scoped hops and pinned address.
 func TestConcurrentMeasurementsKeepTheirOwnDialerState(t *testing.T) {
 	isolateDialerControllers(t)
 	startTestCore(t, `{"outbounds": [{"protocol": "freedom", "tag": "direct"}, {"protocol": "blackhole", "tag": "hop"}]}`)
@@ -249,5 +295,64 @@ func TestConcurrentMeasurementsKeepTheirOwnDialerState(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+// Hold a real temporary core between core.New and the wrapper's subsequent installation. This
+// deterministically exercises the window that an atomic pointer alone would leave open: the
+// running core must keep both its DNS client and outbound manager throughout another creation.
+func TestTemporaryCoreCannotReplaceRunningSystemDialer(t *testing.T) {
+	isolateDialerControllers(t)
+	startTestCore(t, `{
+		"log": {"loglevel": "none"},
+		"dns": {"hosts": {"running-core.test": "127.0.0.2"}},
+		"outbounds": [{"protocol": "freedom", "tag": "direct"}, {"protocol": "blackhole", "tag": "running-only"}]
+	}`)
+
+	const attempts = 32
+	created := make(chan error)
+	checked := make(chan struct{})
+	defer close(checked)
+	go func() {
+		defer close(created)
+		for i := 0; i < attempts; i++ {
+			config, err := coreserial.LoadJSONConfig(strings.NewReader(`{
+				"log": {"loglevel": "none"},
+				"dns": {"hosts": {"running-core.test": "127.0.0.3"}},
+				"outbounds": [{"protocol": "freedom", "tag": "direct"}]
+			}`))
+			if err != nil {
+				created <- err
+				return
+			}
+			inst, err := core.New(config)
+			created <- err
+			if err != nil {
+				return
+			}
+			_, keepGoing := <-checked
+			inst.Close()
+			if !keepGoing {
+				return
+			}
+		}
+	}()
+	for err := range created {
+		if err != nil {
+			t.Fatalf("create temporary core: %v", err)
+		}
+		ips, err := internet.LookupForIP("running-core.test", internet.DomainStrategy_USE_IP, nil)
+		if err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(127, 0, 0, 2)) {
+			t.Errorf("temporary core stole DNS state: ips=%v err=%v", ips, err)
+		}
+		conn, err := internet.DialSystem(context.Background(),
+			xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(9)),
+			&internet.SocketConfig{DialerProxy: "running-only"})
+		if err != nil {
+			t.Errorf("temporary core stole outbound state: %v", err)
+		} else {
+			conn.Close()
+		}
+		checked <- struct{}{}
 	}
 }

@@ -1,0 +1,12 @@
+{
+  "module": "github.com/xtls/xray-core",
+  "version": "v1.260327.1-0.20260728075948-5ca6f4b7d4dc",
+  "module_sum": "h1:fkOkmgHWbF2Q8MdV9VxrsyxRz4OndcrUXUkh1ANBTg0=",
+  "commit": "5ca6f4b7d4dc",
+  "patch": "xray-core.patch",
+  "patch_sha256": "12bcb7eac1506d20e0e41cc85ada2ac1399c153050c77b5df23112f4e9854691",
+  "modified_files": [
+    ".gitignore",
+    "transport/internet/dialer.go"
+  ]
+}

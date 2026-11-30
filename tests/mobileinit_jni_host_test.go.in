@@ -1,0 +1,65 @@
+package mobileinit
+
+import (
+	"fmt"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func TestJNIExceptionOwnership(t *testing.T) {
+	type scenario struct {
+		name                        string
+		failure, secondary, nonnull int
+		pending, textKind           int
+		want                        string
+	}
+	fallback := "Java exception (message unavailable)"
+	cases := []scenario{
+		{name: "no_exception"},
+		{name: "ordinary", pending: 1, want: "ordinary Java failure"},
+		{name: "empty", pending: 1, textKind: 1, want: ""},
+		{name: "unicode", pending: 1, textKind: 2, want: "资源错误"},
+		{name: "exception_object_null", pending: 1, failure: 1, want: fallback},
+		{name: "copy_allocation_failure", pending: 1, failure: 6, want: fallback},
+	}
+	for step, name := range []string{"find_class", "get_method", "to_string", "get_chars"} {
+		for secondary := 0; secondary <= 1; secondary++ {
+			cases = append(cases, scenario{
+				name:    fmt.Sprintf("%s_null_exception_%d", name, secondary),
+				failure: step + 2, secondary: secondary, pending: 1, want: fallback,
+			})
+		}
+		cases = append(cases, scenario{
+			name:    name + "_nonnull_with_secondary_exception",
+			failure: step + 2, secondary: 1, nonnull: 1, pending: 1, want: fallback,
+		})
+	}
+	for attached := 0; attached <= 1; attached++ {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("attached_%d/%s", attached, tc.name), func(t *testing.T) {
+				resetFixture(tc.failure, tc.secondary, tc.nonnull, tc.pending, tc.textKind, attached)
+				err := RunOnJVM(func(vm, env, ctx uintptr) error { return nil })
+				checkFixture(tc.pending)
+				if attached == 0 {
+					deadline := time.Now().Add(time.Second)
+					for fixtureDetached() == 0 && time.Now().Before(deadline) {
+						runtime.Gosched()
+					}
+					if fixtureDetached() != 1 {
+						t.Fatal("owned thread did not detach exactly once")
+					}
+				} else if fixtureDetached() != 0 {
+					t.Fatal("detached a thread already owned by the VM")
+				}
+				if tc.pending == 0 {
+					if err != nil {
+						t.Fatalf("no exception returned %v", err)
+					}
+				} else if err == nil || err.Error() != tc.want {
+					t.Fatalf("exception = %v, want nonnil error with text %q", err, tc.want)
+				}
+			})
+		}
+	}
+}

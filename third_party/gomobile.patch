@@ -1,0 +1,102 @@
+--- a/internal/mobileinit/ctx_android.go
++++ b/internal/mobileinit/ctx_android.go
+@@ -7,6 +7,7 @@
+ /*
+ #include <jni.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ static char* lockJNI(JavaVM *vm, uintptr_t* envp, int* attachedp) {
+ 	JNIEnv* env;
+@@ -35,21 +36,67 @@
+ 	return NULL;
+ }
+ 
+-static char* checkException(uintptr_t jnienv) {
+-	jthrowable exc;
++// Returns whether Java threw, even when formatting or allocation fails. Only
++// the copied message is caller-owned; JNI characters never leave this call.
++static int checkException(uintptr_t jnienv, char** message) {
+ 	JNIEnv* env = (JNIEnv*)jnienv;
++	jthrowable exc = NULL;
++	jclass clazz = NULL;
++	jstring msgStr = NULL;
++	const char* chars = NULL;
++	*message = NULL;
+ 
+ 	if (!(*env)->ExceptionCheck(env)) {
+-		return NULL;
++		return 0;
+ 	}
+ 
+ 	exc = (*env)->ExceptionOccurred(env);
+ 	(*env)->ExceptionClear(env);
++	if (exc == NULL) {
++		goto cleanup;
++	}
+ 
+-	jclass clazz = (*env)->FindClass(env, "java/lang/Throwable");
++	clazz = (*env)->FindClass(env, "java/lang/Throwable");
++	if (clazz == NULL || (*env)->ExceptionCheck(env)) {
++		goto cleanup;
++	}
+ 	jmethodID toString = (*env)->GetMethodID(env, clazz, "toString", "()Ljava/lang/String;");
+-	jobject msgStr = (*env)->CallObjectMethod(env, exc, toString);
+-	return (char*)(*env)->GetStringUTFChars(env, msgStr, 0);
++	if (toString == NULL || (*env)->ExceptionCheck(env)) {
++		goto cleanup;
++	}
++	msgStr = (jstring)(*env)->CallObjectMethod(env, exc, toString);
++	if (msgStr == NULL || (*env)->ExceptionCheck(env)) {
++		goto cleanup;
++	}
++	chars = (*env)->GetStringUTFChars(env, msgStr, 0);
++	if (chars == NULL || (*env)->ExceptionCheck(env)) {
++		goto cleanup;
++	}
++	size_t size = strlen(chars) + 1;
++	*message = (char*)malloc(size);
++	if (*message != NULL) {
++		memcpy(*message, chars, size);
++	}
++
++cleanup:
++	// Formatting can itself throw. Keep the original failure, without leaving
++	// a second pending exception or borrowing references across JNI threads.
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++	}
++	if (chars != NULL) {
++		(*env)->ReleaseStringUTFChars(env, msgStr, chars);
++	}
++	if (msgStr != NULL) {
++		(*env)->DeleteLocalRef(env, msgStr);
++	}
++	if (clazz != NULL) {
++		(*env)->DeleteLocalRef(env, clazz);
++	}
++	if (exc != NULL) {
++		(*env)->DeleteLocalRef(env, exc);
++	}
++	return 1;
+ }
+ 
+ static void unlockJNI(JavaVM *vm) {
+@@ -113,9 +160,14 @@
+ 			return
+ 		}
+ 
+-		if exc := C.checkException(env); exc != nil {
+-			errch <- errors.New(C.GoString(exc))
+-			C.free(unsafe.Pointer(exc))
++		var message *C.char
++		if C.checkException(env, &message) != 0 {
++			text := "Java exception (message unavailable)"
++			if message != nil {
++				text = C.GoString(message)
++				C.free(unsafe.Pointer(message))
++			}
++			errch <- errors.New(text)
+ 			return
+ 		}
+ 		errch <- nil

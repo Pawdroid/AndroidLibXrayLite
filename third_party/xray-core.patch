@@ -1,0 +1,103 @@
+--- a/.gitignore
++++ b/.gitignore
+@@ -66,3 +66,7 @@
+ # Other common ignores
+ *.bak
+ *.tmp
++
++# Preserve files that are tracked upstream when this module is copied as a local snapshot.
++!/main/distro/debug/debug.go
++!/common/buf/data/test_MultiBufferReadAllToByte.dat
+--- a/transport/internet/dialer.go
++++ b/transport/internet/dialer.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"fmt"
+ 	"strings"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/dice"
+@@ -79,12 +80,31 @@
+ 	return effectiveSystemDialer.DestIpAddress()
+ }
+ 
+-var (
++type systemDialerState struct {
+ 	dnsClient dns.Client
+ 	obm       outbound.Manager
++}
++
++var (
++	defaultSystemDialerState    atomic.Pointer[systemDialerState]
++	overriddenSystemDialerState atomic.Pointer[systemDialerState]
+ )
+ 
++func currentSystemDialerState() systemDialerState {
++	if state := overriddenSystemDialerState.Load(); state != nil {
++		return *state
++	}
++	if state := defaultSystemDialerState.Load(); state != nil {
++		return *state
++	}
++	return systemDialerState{}
++}
++
+ func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
++	return lookupForIP(currentSystemDialerState().dnsClient, domain, strategy, localAddr)
++}
++
++func lookupForIP(dnsClient dns.Client, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+ 	if dnsClient == nil {
+ 		return nil, errors.New("DNS client not initialized").AtError()
+ 	}
+@@ -242,6 +262,7 @@
+ 	if sockopt == nil {
+ 		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
+ 	}
++	state := currentSystemDialerState()
+ 
+ 	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
+ 		errors.LogInfo(ctx, "replace destination with "+newDest.String())
+@@ -253,7 +274,7 @@
+ 		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
+ 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
+ 		}
+-		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
++		ips, err := lookupForIP(state.dnsClient, dest.Address.Domain(), finalStrategy, src)
+ 		if err != nil {
+ 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
+ 			if sockopt.DomainStrategy.ForceIP() {
+@@ -268,10 +289,10 @@
+ 	}
+ 
+ 	if len(sockopt.DialerProxy) > 0 {
+-		if obm == nil {
++		if state.obm == nil {
+ 			return nil, errors.New("there is no outbound manager for dialerProxy").AtError()
+ 		}
+-		h := obm.GetHandler(sockopt.DialerProxy)
++		h := state.obm.GetHandler(sockopt.DialerProxy)
+ 		if h == nil {
+ 			return nil, errors.New("there is no outbound handler for dialerProxy").AtError()
+ 		}
+@@ -282,6 +303,16 @@
+ }
+ 
+ func InitSystemDialer(dc dns.Client, om outbound.Manager) {
+-	dnsClient = dc
+-	obm = om
+-}
++	defaultSystemDialerState.Store(&systemDialerState{dnsClient: dc, obm: om})
++}
++
++// OverrideSystemDialer installs an embedding application's process-wide DNS and outbound
++// manager without letting core.New temporarily replace them during another core's creation.
++// Passing two nil values clears the override and restores InitSystemDialer's default state.
++func OverrideSystemDialer(dc dns.Client, om outbound.Manager) {
++	if dc == nil && om == nil {
++		overriddenSystemDialerState.Store(nil)
++		return
++	}
++	overriddenSystemDialerState.Store(&systemDialerState{dnsClient: dc, obm: om})
++}

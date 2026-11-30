@@ -2,6 +2,10 @@ module github.com/2dust/AndroidLibXrayLite
 
 go 1.26
 
+replace github.com/xtls/xray-core => ./third_party/xray-core
+
+replace github.com/sagernet/gomobile => ./third_party/gomobile
+
 require (
 	github.com/apernet/quic-go v0.59.1-0.20260425001925-6c6cc9bcb716
 	github.com/xtls/xray-core v1.260327.1-0.20260728075948-5ca6f4b7d4dc

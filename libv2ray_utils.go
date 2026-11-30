@@ -22,6 +22,10 @@ import (
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
 // Returns an empty string if the stats manager is not initialized or no counters exist.
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
+	// StopLoop clears statsManager; keep the manager alive until this snapshot is complete.
+	x.coreMutex.Lock()
+	defer x.coreMutex.Unlock()
+
 	if x.statsManager == nil {
 		return ""
 	}
@@ -59,7 +63,12 @@ func (x *CoreController) MeasureDelay(url string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	return measureInstDelay(ctx, x.coreInstance, url)
+	// Snapshot the instance without holding up StopLoop for the network request.
+	x.coreMutex.Lock()
+	inst := x.coreInstance
+	x.coreMutex.Unlock()
+
+	return measureInstDelay(ctx, inst, url)
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL

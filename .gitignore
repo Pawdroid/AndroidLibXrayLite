@@ -42,3 +42,6 @@ node_modules/
 
 # Ignore Go vendor dependencies
 vendor/
+
+# The fixed Xray source snapshot includes generated Go sources needed for builds.
+!third_party/xray-core/**
