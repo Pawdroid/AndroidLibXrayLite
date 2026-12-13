@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"sync"
@@ -15,7 +14,6 @@ import (
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
@@ -33,13 +31,17 @@ type Observer struct {
 	status     []*OutboundStatus
 
 	finished *done.Instance
+	runCtx   context.Context
+	cancel   context.CancelFunc
 
 	ohm        outbound.Manager
 	dispatcher routing.Dispatcher
 }
 
 func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
-	return &ObservationResult{Status: o.status}, nil
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	return &ObservationResult{Status: slices.Clone(o.status)}, nil
 }
 
 func (o *Observer) Type() interface{} {
@@ -47,7 +49,9 @@ func (o *Observer) Type() interface{} {
 }
 
 func (o *Observer) Start() error {
-	if o.config != nil && len(o.config.SubjectSelector) != 0 {
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	if o.finished == nil && o.config != nil && len(o.config.SubjectSelector) != 0 {
 		o.finished = done.New()
 		go o.background()
 	}
@@ -55,67 +59,94 @@ func (o *Observer) Start() error {
 }
 
 func (o *Observer) Close() error {
-	if o.finished != nil {
-		return o.finished.Close()
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	if o.finished == nil {
+		o.finished = done.New()
 	}
-	return nil
+	if o.cancel != nil {
+		o.cancel()
+	}
+	return o.finished.Close()
+}
+
+func (o *Observer) probeContext() context.Context {
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	if o.runCtx == nil {
+		o.runCtx, o.cancel = context.WithCancel(o.ctx)
+		if o.finished != nil && o.finished.Done() {
+			o.cancel()
+		}
+	}
+	return o.runCtx
 }
 
 func (o *Observer) background() {
-	for !o.finished.Done() {
+	ctx := o.probeContext()
+	sleepTime := time.Second * 10
+	if o.config.ProbeInterval > 0 {
+		sleepTime = time.Duration(o.config.ProbeInterval)
+	}
+	wait := func() bool {
+		timer := time.NewTimer(sleepTime)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return ctx.Err() == nil
+		}
+	}
+	for ctx.Err() == nil {
 		hs, ok := o.ohm.(outbound.HandlerSelector)
 		if !ok {
 			errors.LogInfo(o.ctx, "outbound.Manager is not a HandlerSelector")
 			return
 		}
-
 		outbounds := hs.Select(o.config.SubjectSelector)
-
 		o.clearRemovedOutbounds(outbounds)
 
-		sleepTime := time.Second * 10
-		if o.config.ProbeInterval != 0 {
-			sleepTime = time.Duration(o.config.ProbeInterval)
-		}
-
-		if !o.config.EnableConcurrency {
+		if !o.config.EnableConcurrency && len(outbounds) > 0 {
 			sort.Strings(outbounds)
 			for _, v := range outbounds {
 				result := o.probe(v)
 				o.updateStatusForResult(v, &result)
-				if o.finished.Done() {
+				if !wait() {
 					return
 				}
-				time.Sleep(sleepTime)
 			}
 			continue
 		}
 
 		ch := make(chan struct{}, len(outbounds))
-
 		for _, v := range outbounds {
+			if ctx.Err() != nil {
+				return
+			}
 			go func(v string) {
 				result := o.probe(v)
 				o.updateStatusForResult(v, &result)
 				ch <- struct{}{}
 			}(v)
 		}
-
 		for range outbounds {
 			select {
 			case <-ch:
-			case <-o.finished.Wait():
+			case <-ctx.Done():
 				return
 			}
 		}
-		time.Sleep(sleepTime)
+		if !wait() {
+			return
+		}
 	}
 }
 
 func (o *Observer) clearRemovedOutbounds(outbounds []string) {
 	o.statusLock.Lock()
 	defer o.statusLock.Unlock()
-	if len(o.status) == 0 {
+	if len(o.status) == 0 || (o.runCtx != nil && o.runCtx.Err() != nil) {
 		return
 	}
 	var pruned []*OutboundStatus
@@ -128,35 +159,32 @@ func (o *Observer) clearRemovedOutbounds(outbounds []string) {
 }
 
 func (o *Observer) probe(outbound string) ProbeResult {
+	parent := o.probeContext()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
 	errorCollectorForRequest := newErrorCollector()
-
+	trackedCtx := session.TrackedConnectionError(ctx, errorCollectorForRequest)
 	httpTransport := http.Transport{
-		Proxy: func(*http.Request) (*url.URL, error) {
-			return nil, nil
-		},
-		DialContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
-			var connection net.Conn
-			taskErr := task.Run(ctx, func() error {
-				// MUST use Xray's built in context system
-				dest, err := v2net.ParseDestination(network + ":" + addr)
-				if err != nil {
-					return errors.New("cannot understand address").Base(err)
-				}
-				trackedCtx := session.TrackedConnectionError(o.ctx, errorCollectorForRequest)
-				conn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)
-				if err != nil {
-					return errors.New("cannot dial remote address ", dest).Base(err)
-				}
-				connection = conn
-				return nil
-			})
-			if taskErr != nil {
-				return nil, errors.New("cannot finish connection").Base(taskErr)
+		DisableKeepAlives: true,
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			dest, err := v2net.ParseDestination(network + ":" + addr)
+			if err != nil {
+				return nil, errors.New("cannot understand address").Base(err)
 			}
-			return connection, nil
+			// The HTTP transport may detach the dial from request cancellation.
+			// Keep the Xray instance and the deadline of this single probe.
+			if err := trackedCtx.Err(); err != nil {
+				return nil, err
+			}
+			conn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)
+			if err != nil {
+				return nil, errors.New("cannot dial remote address ", dest).Base(err)
+			}
+			return conn, nil
 		},
 		TLSHandshakeTimeout: time.Second * 5,
 	}
+	defer httpTransport.CloseIdleConnections()
 	httpClient := &http.Client{
 		Transport: &httpTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -166,25 +194,33 @@ func (o *Observer) probe(outbound string) ProbeResult {
 		Timeout: time.Second * 5,
 	}
 	var GETTime time.Duration
-	err := task.Run(o.ctx, func() error {
+	err := func() error {
 		startTime := time.Now()
 		probeURL := "https://www.google.com/generate_204"
 		if o.config.ProbeUrl != "" {
 			probeURL = o.config.ProbeUrl
 		}
-		req, _ := http.NewRequest(http.MethodGet, probeURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+		if err != nil {
+			return errors.New("invalid probe URL")
+		}
 		utils.TryDefaultHeadersWith(req.Header, "nav")
 		response, err := httpClient.Do(req)
 		if err != nil {
 			return errors.New("outbound failed to relay connection").Base(err)
 		}
-		if response.Body != nil {
-			response.Body.Close()
+		defer response.Body.Close()
+		if err := ValidateProbeResponse(probeURL, response); err != nil {
+			return err
 		}
 		endTime := time.Now()
 		GETTime = endTime.Sub(startTime)
 		return nil
-	})
+	}()
+	if parent.Err() != nil {
+		// Stopping the observer is not evidence of a failed route.
+		return ProbeResult{}
+	}
 	if err != nil {
 		errorMessage := "the outbound " + outbound + " is dead: GET request failed:" + err.Error() + "with outbound handler report underlying connection failed"
 		errors.LogInfoInner(o.ctx, errorCollectorForRequest.UnderlyingError(), errorMessage)
@@ -197,9 +233,14 @@ func (o *Observer) probe(outbound string) ProbeResult {
 func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
 	o.statusLock.Lock()
 	defer o.statusLock.Unlock()
+	if o.runCtx != nil && o.runCtx.Err() != nil {
+		return
+	}
 	var status *OutboundStatus
 	if location := o.findStatusLocationLockHolderOnly(outbound); location != -1 {
-		status = o.status[location]
+		// Previously delivered observations can still be in use by the router.
+		status = proto.Clone(o.status[location]).(*OutboundStatus)
+		o.status[location] = status
 	} else {
 		status = &OutboundStatus{}
 		o.status = append(o.status, status)

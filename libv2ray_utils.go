@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -106,6 +105,18 @@ func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error
 	return measureInstDelay(context.Background(), inst, url)
 }
 
+// core.Dial returns a pipe before the outbound handshake completes. Closing
+// only the pipe cannot wake an outbound still waiting for an upgrade reply.
+type measurementConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *measurementConn) Close() error {
+	c.cancel()
+	return c.Conn.Close()
+}
+
 // measureInstDelay measures the delay for an instance to a given URL
 func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int64, error) {
 	if inst == nil {
@@ -116,21 +127,40 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		url = "https://www.google.com/generate_204"
 	}
 
+	// net/http detaches the dial context from the request for connection
+	// reuse. Limit cancellation to this transport and its own connections.
+	measurement, finish := context.WithCancel(ctx)
+	defer finish()
 	tr := &http.Transport{
 		TLSHandshakeTimeout: 6 * time.Second,
 		DisableKeepAlives:   false,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
 			if err != nil {
 				return nil, err
 			}
-			return core.Dial(ctx, inst, dest)
+			connCtx, cancel := context.WithCancel(measurement)
+			stop := context.AfterFunc(dialCtx, cancel)
+			conn, err := core.Dial(connCtx, inst, dest)
+			if err != nil {
+				stop()
+				cancel()
+				return nil, err
+			}
+			return &measurementConn{Conn: conn, cancel: func() {
+				stop()
+				cancel()
+			}}, nil
 		},
 	}
 
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   12 * time.Second,
+		// A captive portal must not count as a successful probe.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	var minDuration int64 = -1
@@ -163,16 +193,10 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			continue
 		}
 
-		_, err = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		// Only accept a 204 or an explicitly empty 200, like the connected probe.
+		if resp.StatusCode != http.StatusNoContent && !(resp.StatusCode == http.StatusOK && resp.ContentLength == 0) {
 			lastErr = fmt.Errorf("invalid status: %s", resp.Status)
-			continue
-		}
-
-		if err != nil {
-			lastErr = fmt.Errorf("failed to read response body: %w", err)
 			continue
 		}
 

@@ -104,3 +104,23 @@ func TestHealthPingResultsIgnoreOutdated(t *testing.T) {
 		t.Errorf("expected: %v, actual: %v", expected, actual)
 	}
 }
+
+func TestLongRTTsKeepNanosecondPrecisionOn32Bit(t *testing.T) {
+	for _, tc := range []struct {
+		values             []time.Duration
+		average, deviation time.Duration
+	}{
+		{[]time.Duration{2500 * time.Millisecond}, 2500 * time.Millisecond, 1250 * time.Millisecond},
+		{[]time.Duration{1200 * time.Millisecond, 1200 * time.Millisecond}, 1200 * time.Millisecond, 0},
+		{[]time.Duration{2200 * time.Millisecond, 2200 * time.Millisecond}, 2200 * time.Millisecond, 0},
+		{[]time.Duration{time.Second, time.Duration(math.MaxInt64), 29 * time.Second}, 15 * time.Second, 14 * time.Second},
+	} {
+		rtts := burst.NewHealthPingResult(len(tc.values), time.Hour)
+		for _, v := range tc.values {
+			rtts.Put(v)
+		}
+		if got := rtts.Get(); got.Average != tc.average || got.Deviation != tc.deviation {
+			t.Errorf("samples %v: average %v, deviation %v", tc.values, got.Average, got.Deviation)
+		}
+	}
+}

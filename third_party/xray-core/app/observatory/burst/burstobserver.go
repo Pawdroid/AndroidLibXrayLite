@@ -3,11 +3,11 @@ package burst
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/features/outbound"
@@ -22,7 +22,8 @@ type Observer struct {
 	statusLock sync.Mutex
 	hp         *HealthPing
 
-	finished *done.Instance
+	started bool
+	closed  bool
 
 	ohm outbound.Manager
 }
@@ -39,21 +40,24 @@ func (o *Observer) createResult() []*observatory.OutboundStatus {
 	var result []*observatory.OutboundStatus
 	o.hp.access.Lock()
 	defer o.hp.access.Unlock()
+	// Use one expiry boundary for every outbound and every field in this snapshot.
+	now := time.Now()
 	for name, value := range o.hp.Results {
+		stats := value.getStatistics(now)
 		status := observatory.OutboundStatus{
-			Alive:           value.getStatistics().All != value.getStatistics().Fail,
-			Delay:           value.getStatistics().Average.Milliseconds(),
+			Alive:           stats.All > stats.Fail, // A valid sub-millisecond RTT also rounds to zero.
+			Delay:           stats.Average.Milliseconds(),
 			LastErrorReason: "",
 			OutboundTag:     name,
 			LastSeenTime:    0,
 			LastTryTime:     0,
 			HealthPing: &observatory.HealthPingMeasurementResult{
-				All:       int64(value.getStatistics().All),
-				Fail:      int64(value.getStatistics().Fail),
-				Deviation: int64(value.getStatistics().Deviation),
-				Average:   int64(value.getStatistics().Average),
-				Max:       int64(value.getStatistics().Max),
-				Min:       int64(value.getStatistics().Min),
+				All:       int64(stats.All),
+				Fail:      int64(stats.Fail),
+				Deviation: int64(stats.Deviation),
+				Average:   int64(stats.Average),
+				Max:       int64(stats.Max),
+				Min:       int64(stats.Min),
 			},
 		}
 		result = append(result, &status)
@@ -66,8 +70,13 @@ func (o *Observer) Type() interface{} {
 }
 
 func (o *Observer) Start() error {
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	if o.closed || o.started {
+		return nil
+	}
 	if o.config != nil && len(o.config.SubjectSelector) != 0 {
-		o.finished = done.New()
+		o.started = true
 		o.hp.StartScheduler(func() ([]string, error) {
 			hs, ok := o.ohm.(outbound.HandlerSelector)
 			if !ok {
@@ -82,9 +91,15 @@ func (o *Observer) Start() error {
 }
 
 func (o *Observer) Close() error {
-	if o.finished != nil {
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	if o.closed {
+		return nil
+	}
+	o.closed = true
+	// A manual Check can be in progress without a scheduler or subject selector.
+	if o.hp != nil {
 		o.hp.StopScheduler()
-		return o.finished.Close()
 	}
 	return nil
 }

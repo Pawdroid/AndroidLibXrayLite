@@ -92,9 +92,10 @@ func createKernelTun(localAddresses, dnsServers []netip.Addr, mtu int) (tdev tun
 	if err != nil {
 		return nil, nil, err
 	}
+	cleanup := wgt.Close
 	defer func() {
 		if err != nil {
-			_ = wgt.Close()
+			_ = cleanup()
 		}
 	}()
 
@@ -134,11 +135,7 @@ func createKernelTun(localAddresses, dnsServers []netip.Addr, mtu int) (tdev tun
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() {
-		if err != nil {
-			t.Close()
-		}
-	}()
+	cleanup = t.Close
 
 	l, err := netlink.LinkByName(n)
 	if err != nil {
@@ -250,7 +247,6 @@ func (tun *kernelTun) Close() (err error) {
 		errs = append(errs, fmt.Errorf("failed to close device: %w", err))
 	}
 	tun.handle.Close()
-	errs = append(errs, tun.Device.Close())
 	return goerrors.Join(errs...)
 }
 

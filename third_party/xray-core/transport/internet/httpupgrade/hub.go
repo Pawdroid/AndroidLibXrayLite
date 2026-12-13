@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -48,7 +49,8 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	// timeout and header limit are the same as websocket
 	conn.SetReadDeadline(time.Now().Add(time.Second * 4))
 	defer conn.SetReadDeadline(time.Time{})
-	connReader := bufio.NewReader(io.LimitReader(conn, 12288))
+	header := &io.LimitedReader{R: conn, N: 12288}
+	connReader := bufio.NewReader(header)
 
 	req, err := http.ReadRequest(connReader)
 	if err != nil {
@@ -93,6 +95,12 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
 
+	if connReader.Buffered() != 0 {
+		// Early data may arrive in the same read as the request. Keep it
+		// and lift the header-only limit for the upgraded byte stream.
+		header.N = math.MaxInt64
+		conn = &ConnRF{Conn: conn, reader: connReader}
+	}
 	return stat.Connection(newConnection(conn, remoteAddr)), nil
 }
 

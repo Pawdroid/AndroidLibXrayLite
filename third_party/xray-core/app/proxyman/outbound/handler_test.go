@@ -3,6 +3,7 @@ package outbound_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,6 +88,58 @@ func TestOutboundWithStatCounter(t *testing.T) {
 	}
 }
 
+type cacheTestHandler struct {
+	outbound.Handler
+	tag string
+}
+
+func (h cacheTestHandler) Tag() string { return h.tag }
+
+func TestTagsCacheSnapshots(t *testing.T) {
+	ctx := context.Background()
+	m, err := New(ctx, &proxyman.OutboundConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(tag string) {
+		t.Helper()
+		if err := m.AddHandler(ctx, cacheTestHandler{tag: tag}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(selectors, want []string) {
+		t.Helper()
+		got := m.Select(selectors)
+		if !slices.Equal(got, want) {
+			t.Errorf("Select(%q) = %q, want %q", selectors, got, want)
+		}
+	}
+	add("a,b")
+	add("b")
+	add("a")
+	check(nil, nil)
+	check([]string{""}, []string{"a", "a,b", "b"})
+	check([]string{"a,b"}, []string{"a,b"})
+	check([]string{"a", "b"}, []string{"a", "a,b", "b"})
+
+	// Neither a miss nor a hit may expose storage owned by the cache.
+	prefix := []string{"a"}
+	m.Select(prefix)[0] = "changed on miss"
+	check(prefix, []string{"a", "a,b"})
+	m.Select(prefix)[0] = "changed on hit"
+	check(prefix, []string{"a", "a,b"})
+	snapshot := m.Select(prefix)
+	add("aa")
+	check(prefix, []string{"a", "a,b", "aa"})
+	if err := m.RemoveHandler(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	check(prefix, []string{"a,b", "aa"})
+	if !slices.Equal(snapshot, []string{"a", "a,b"}) {
+		t.Errorf("earlier selection changed: %q", snapshot)
+	}
+}
+
 func TestTagsCache(t *testing.T) {
 	test_duration := 10 * time.Second
 	threads_num := 50
@@ -107,11 +160,11 @@ func TestTagsCache(t *testing.T) {
 	v.AddFeature(ohm)
 	ctx := context.WithValue(context.Background(), xrayKey, v)
 
-	stop_add_rm := false
+	var stop_add_rm atomic.Bool
 	wg_add_rm := sync.WaitGroup{}
 	addHandlers := func() {
 		defer wg_add_rm.Done()
-		for !stop_add_rm {
+		for !stop_add_rm.Load() {
 			time.Sleep(delay)
 			idx := counter.Add(1)
 			tag := fmt.Sprintf("%s%d", tags_prefix, idx)
@@ -134,7 +187,7 @@ func TestTagsCache(t *testing.T) {
 
 	rmHandlers := func() {
 		defer wg_add_rm.Done()
-		for !stop_add_rm {
+		for !stop_add_rm.Load() {
 			time.Sleep(delay)
 			tags.Range(func(key interface{}, value interface{}) bool {
 				if _, ok := tags.LoadAndDelete(key); ok {
@@ -149,10 +202,10 @@ func TestTagsCache(t *testing.T) {
 
 	selectors := []string{tags_prefix}
 	wg_get := sync.WaitGroup{}
-	stop_get := false
+	var stop_get atomic.Bool
 	getTags := func() {
 		defer wg_get.Done()
-		for !stop_get {
+		for !stop_get.Load() {
 			time.Sleep(delay)
 			_ = ohm.Select(selectors)
 			// t.Logf("get tags: %v", tag)
@@ -168,8 +221,8 @@ func TestTagsCache(t *testing.T) {
 	}
 
 	time.Sleep(test_duration)
-	stop_add_rm = true
+	stop_add_rm.Store(true)
 	wg_add_rm.Wait()
-	stop_get = true
+	stop_get.Store(true)
 	wg_get.Wait()
 }

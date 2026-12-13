@@ -100,22 +100,53 @@ func currentSystemDialerState() systemDialerState {
 	return systemDialerState{}
 }
 
-func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
-	return lookupForIP(currentSystemDialerState().dnsClient, domain, strategy, localAddr)
+// DialerPins is an optional, instance-local overlay for the system resolver.
+// A missing match keeps the normal resolver, address family and fallback rules.
+type DialerPins func(string, dns.IPOption) []net.IP
+
+type dialerPinsKey struct{}
+
+func ContextWithDialerPins(ctx context.Context, pins DialerPins) context.Context {
+	if pins == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dialerPinsKey{}, pins)
 }
 
-func lookupForIP(dnsClient dns.Client, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+func DialerPinsFromContext(ctx context.Context) DialerPins {
+	pins, _ := ctx.Value(dialerPinsKey{}).(DialerPins)
+	return pins
+}
+
+func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+	return DialerPins(nil).LookupForIP(domain, strategy, localAddr)
+}
+
+func (pins DialerPins) LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+	return pins.lookupForIP(currentSystemDialerState().dnsClient, domain, strategy, localAddr)
+}
+
+func (pins DialerPins) lookupForIP(dnsClient dns.Client, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
 	if dnsClient == nil {
 		return nil, errors.New("DNS client not initialized").AtError()
 	}
 
-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
+	lookup := func(option dns.IPOption) ([]net.IP, error) {
+		if pins != nil {
+			if ips := pins(domain, option); len(ips) != 0 {
+				return ips, nil
+			}
+		}
+		ips, _, err := dnsClient.LookupIP(domain, option)
+		return ips, err
+	}
+	ips, err := lookup(dns.IPOption{
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
 	{ // Resolve fallback
 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
+			ips, err = lookup(dns.IPOption{
 				IPv4Enable: strategy.FallbackIP4(),
 				IPv6Enable: strategy.FallbackIP6(),
 			})
@@ -126,6 +157,13 @@ func lookupForIP(dnsClient dns.Client, domain string, strategy DomainStrategy, l
 		return nil, dns.ErrEmptyResponse
 	}
 	return ips, err
+}
+
+type redirectCancel context.CancelFunc
+
+func (cancel redirectCancel) Close() error {
+	cancel()
+	return nil
 }
 
 func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.Handler) net.Conn {
@@ -140,7 +178,14 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	ur, uw := pipe.New(pipe.OptionsFromContext(ctx)...)
 	dr, dw := pipe.New(pipe.OptionsFromContext(ctx)...)
 
-	go h.Dispatch(context.WithoutCancel(ctx), &transport.Link{Reader: ur, Writer: dw})
+	// A caller can cancel the dial context while still using the returned
+	// connection. Only closing that connection should cancel its next hop,
+	// including a handshake which hasn't started reading the pipes yet.
+	hop, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	go func() {
+		defer cancel()
+		h.Dispatch(hop, &transport.Link{Reader: ur, Writer: dw})
+	}()
 	var readerOpt cnc.ConnectionOption
 	if dst.Network == net.Network_TCP {
 		readerOpt = cnc.ConnectionOutputMulti(dr)
@@ -150,7 +195,7 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	nc := cnc.NewConnection(
 		cnc.ConnectionInputMulti(uw),
 		readerOpt,
-		cnc.ConnectionOnClose(common.ChainedClosable{uw, dw}),
+		cnc.ConnectionOnClose(common.ChainedClosable{redirectCancel(cancel), uw, dw}),
 	)
 	return nc
 }
@@ -274,7 +319,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
-		ips, err := lookupForIP(state.dnsClient, dest.Address.Domain(), finalStrategy, src)
+		ips, err := DialerPinsFromContext(ctx).lookupForIP(state.dnsClient, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
 			if sockopt.DomainStrategy.ForceIP() {

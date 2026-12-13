@@ -3,9 +3,12 @@ package httpupgrade
 import (
 	"bufio"
 	"context"
+	stdnet "net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -20,30 +23,59 @@ type ConnRF struct {
 	net.Conn
 	Req   *http.Request
 	First bool
+
+	readMu     sync.Mutex
+	reader     *bufio.Reader
+	upgradeErr error
+	closed     atomic.Bool
+}
+
+func (c *ConnRF) Close() error {
+	// A blocked Read holds readMu. Close must be able to interrupt it.
+	if c.closed.Swap(true) {
+		return stdnet.ErrClosed
+	}
+	return c.Conn.Close()
 }
 
 func (c *ConnRF) Read(b []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	if c.closed.Load() {
+		return 0, stdnet.ErrClosed
+	}
+	if c.upgradeErr != nil {
+		return 0, c.upgradeErr
+	}
 	if c.First {
 		c.First = false
-		// create reader capped to size of `b`, so it can be fully drained into
-		// `b` later with a single Read call
-		reader := bufio.NewReaderSize(c.Conn, len(b))
+		// Keep the reader: parsing the upgrade response can also prefetch
+		// protocol bytes, including during the zero-length handshake probe.
+		reader := bufio.NewReader(c.Conn)
 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
 		if err != nil {
+			c.upgradeErr = err
 			return 0, err
 		}
 		if resp.Status != "101 Switching Protocols" ||
 			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
-			return 0, errors.New("unrecognized reply")
+			c.upgradeErr = errors.New("unrecognized reply")
+			return 0, c.upgradeErr
 		}
-		// drain remaining bufreader
-		return reader.Read(b[:reader.Buffered()])
+		c.reader = reader
+	}
+	if c.reader != nil {
+		return c.reader.Read(b)
 	}
 	return c.Conn.Read(b)
 }
 
-func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
+func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (result net.Conn, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
 
 	pconn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
@@ -60,6 +92,28 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 		}
 		pconn = newConn
 	}
+
+	// Request.Write and ReadResponse don't observe the dialing context. Own
+	// the socket until the handshake completes, then detach cancellation
+	// before returning a usable connection (including early-data mode).
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		pconn.Close()
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+			result, err = nil, ctx.Err()
+			return
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			result, err = nil, ctxErr
+		}
+		if err != nil {
+			pconn.Close()
+		}
+	}()
 
 	var conn net.Conn
 	var requestURL url.URL

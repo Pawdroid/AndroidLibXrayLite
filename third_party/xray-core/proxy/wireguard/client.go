@@ -5,7 +5,6 @@ import (
 	"fmt"
 	gonet "net"
 	"net/netip"
-	reflect "reflect"
 	"strings"
 	"sync"
 
@@ -34,15 +33,17 @@ type Handler struct {
 	conf          *DeviceConfig
 	policyManager policy.Manager
 	dns           dns.Client
+	dialerPins    internet.DialerPins
 
 	streamSettings  *internet.MemoryStreamConfig
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
-	tun  tun.Device
-	tnet *Net
-	dev  *device.Device
-	mu   sync.Mutex
+	tun    tun.Device // owned by the handler only until handed to NewDevice
+	tnet   *Net
+	dev    *device.Device
+	closed bool
+	mu     sync.Mutex
 }
 
 func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
@@ -83,6 +84,26 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		}
 	}
 
+	tun, tnet, err := createClientTun(conf)
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{
+		conf:          conf,
+		policyManager: p,
+		dns:           d,
+		dialerPins:    internet.DialerPinsFromContext(ctx),
+
+		streamSettings:  streamSettings,
+		uplinkCounter:   uplinkCounter,
+		downlinkCounter: downlinkCounter,
+
+		tun:  tun,
+		tnet: tnet,
+	}, nil
+}
+
+func createClientTun(conf *DeviceConfig) (tun.Device, *Net, error) {
 	localAddresses := make([]netip.Addr, 0, len(conf.Endpoint))
 	for _, localaddress := range conf.Endpoint {
 		addr, err := netip.ParseAddr(localaddress)
@@ -95,38 +116,21 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 			localAddresses = append(localAddresses, prefix.Addr())
 			continue
 		}
-		return nil, err
+		return nil, nil, err
 	}
 
 	kernelTunSupported, err := KernelTunSupported()
 	if err != nil {
 		errors.LogWarningInner(context.Background(), err, "Failed to check kernel TUN support")
 	}
-	var tun tun.Device
-	var tnet *Net
+	dnsServers := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("2606:4700:4700::1001")}
 	if !conf.NoKernelTun && kernelTunSupported {
 		errors.LogWarning(context.Background(), "Using kernel TUN")
-		tun, tnet, err = createKernelTun(localAddresses, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("2606:4700:4700::1001")}, int(conf.Mtu))
-	} else {
-		errors.LogWarning(context.Background(), "Using gVisor TUN")
-		tun, tnet, _, err = CreateNetTUN(localAddresses, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("2606:4700:4700::1001")}, int(conf.Mtu), true)
+		return createKernelTun(localAddresses, dnsServers, int(conf.Mtu))
 	}
-	if err != nil {
-		return nil, err
-	}
-
-	return &Handler{
-		conf:          conf,
-		policyManager: p,
-		dns:           d,
-
-		streamSettings:  streamSettings,
-		uplinkCounter:   uplinkCounter,
-		downlinkCounter: downlinkCounter,
-
-		tun:  tun,
-		tnet: tnet,
-	}, nil
+	errors.LogWarning(context.Background(), "Using gVisor TUN")
+	tun, tnet, _, err := CreateNetTUN(localAddresses, dnsServers, int(conf.Mtu), true)
+	return tun, tnet, err
 }
 
 // Process implements proxy.Outbound.Process.
@@ -173,6 +177,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -238,10 +243,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 func (h *Handler) Close() (err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.closed = true
 	if h.dev != nil {
 		h.dev.Close()
 		h.dev = nil
-		h.tun = nil
 	} else if h.tun != nil {
 		h.tun.Close()
 		h.tun = nil
@@ -252,19 +257,16 @@ func (h *Handler) Close() (err error) {
 func (h *Handler) init(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.tun == nil {
+	if h.closed {
 		return errors.New("closed")
 	}
-	if h.dev != nil {
-		return h.dev.Up()
-	}
-	resolveFunc := h.resolveLocal
 	listenFunc := func() (net.PacketConn, error) {
 		dest, err := net.ParseDestination("udp:" + h.conf.Peers[0].Endpoint)
 		if err != nil {
 			return nil, err
 		}
-		conn, err := internet.DialSystem(ctx, dest, h.streamSettings.SocketSettings)
+		// WireGuard opens the UDP socket directly, outside the outbound dialer.
+		conn, err := internet.DialSystem(internet.ContextWithDialerPins(ctx, h.dialerPins), dest, h.streamSettings.SocketSettings)
 		if err != nil {
 			return nil, err
 		}
@@ -275,7 +277,8 @@ func (h *Handler) init(ctx context.Context) error {
 		case *cnc.Connection:
 			pktConn = &internet.FakePacketConn{Conn: c}
 		default:
-			panic(reflect.TypeOf(c))
+			conn.Close()
+			return nil, errors.New("wireguard requires a packet connection")
 		}
 		if h.streamSettings.UdpmaskManager != nil {
 			newConn, err := h.streamSettings.UdpmaskManager.WrapPacketConnClient(pktConn)
@@ -294,7 +297,29 @@ func (h *Handler) init(ctx context.Context) error {
 		}
 		return pktConn, nil
 	}
-	bind := &bind{}
+	if h.dev != nil {
+		// Up can fail on a transient network error. Reuse the configured device
+		// and give a new bind attempt the current request's live context.
+		b := h.dev.Bind().(*bind)
+		b.mu.Lock()
+		if b.PacketConn == nil {
+			b.listenFunc = listenFunc
+		}
+		b.mu.Unlock()
+		return h.dev.Up()
+	}
+	if h.tun == nil {
+		var err error
+		h.tun, h.tnet, err = createClientTun(h.conf)
+		if err != nil {
+			return err
+		}
+	}
+	bind := &bind{
+		resolveFunc: h.resolveLocal,
+		listenFunc:  listenFunc,
+		reserved:    h.conf.Reserved,
+	}
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) {
 			log.Record(&log.GeneralMessage{
@@ -309,11 +334,13 @@ func (h *Handler) init(ctx context.Context) error {
 			})
 		},
 	}
+	// NewDevice starts the TUN event reader immediately. Keep bind.Open from
+	// publishing a receive callback before the device's Down method is set.
+	bind.mu.Lock()
 	dev := device.NewDevice(h.tun, bind, logger)
-	bind.resolveFunc = resolveFunc
-	bind.listenFunc = listenFunc
+	h.tun = nil
 	bind.downFunc = dev.Down
-	bind.reserved = h.conf.Reserved
+	bind.mu.Unlock()
 	var cfg strings.Builder
 	cfg.WriteString("private_key=" + h.conf.SecretKey + "\n")
 	for _, peer := range h.conf.Peers {
@@ -329,21 +356,28 @@ func (h *Handler) init(ctx context.Context) error {
 			cfg.WriteString("persistent_keepalive_interval=" + peer.KeepAlive + "\n")
 		}
 	}
-	err := dev.IpcSet(cfg.String())
-	if err != nil {
-		return err
-	}
-	err = dev.Up()
-	if err != nil {
+	if err := dev.IpcSet(cfg.String()); err != nil {
+		// The device owns this TUN and its workers even when configuration
+		// fails. A subsequent request must build a fresh pair.
+		dev.Close()
+		h.tnet = nil
 		return err
 	}
 	h.dev = dev
-	return nil
+	return dev.Up()
 }
 
 func (h *Handler) resolveLocal(host string) (net.IP, error) {
 	return resolveDomain(host, h.conf.DomainStrategy, func(host string) ([]net.IP, error) {
-		ips, _, err := h.dns.LookupIP(host, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+		// bind.Send writes to the separately resolved peer endpoint, not the
+		// socket's default destination. Use this instance's pins here as well.
+		option := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
+		if h.dialerPins != nil {
+			if ips := h.dialerPins(host, option); len(ips) != 0 {
+				return ips, nil
+			}
+		}
+		ips, _, err := h.dns.LookupIP(host, option)
 		return ips, err
 	})
 }

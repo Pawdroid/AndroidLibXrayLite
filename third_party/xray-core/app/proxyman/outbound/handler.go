@@ -59,6 +59,7 @@ func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter)
 // Handler implements outbound.Handler.
 type Handler struct {
 	tag             string
+	dialerPins      internet.DialerPins
 	senderSettings  *proxyman.SenderConfig
 	streamSettings  *internet.MemoryStreamConfig
 	proxyConfig     proto.Message
@@ -77,6 +78,7 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 	uplinkCounter, downlinkCounter := getStatCounter(v, config.Tag)
 	h := &Handler{
 		tag:             config.Tag,
+		dialerPins:      internet.DialerPinsFromContext(ctx),
 		outboundManager: v.GetFeature(outbound.ManagerType()).(outbound.Manager),
 		uplinkCounter:   uplinkCounter,
 		downlinkCounter: downlinkCounter,
@@ -187,7 +189,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
 			strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
 		}
-		ips, err := internet.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
+		ips, err := h.dialerPins.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
 		if err != nil {
 			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
 			if h.senderSettings.TargetStrategy.ForceIP() {
@@ -309,6 +311,9 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		}
 	}
 
+	// Request contexts can be detached or created by a transport. Restore this handler's
+	// instance-local pins before handing the request off to the network dialer.
+	ctx = internet.ContextWithDialerPins(ctx, h.dialerPins)
 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
 	conn = h.getStatCouterConnection(conn)
 	outbounds := session.OutboundsFromContext(ctx)
@@ -376,6 +381,7 @@ func (h *Handler) Start() error {
 
 // Close implements common.Closable.
 func (h *Handler) Close() error {
+	h.streamSettings.CloseDialerClients()
 	common.Close(h.mux)
 	common.Close(h.proxy)
 	return nil

@@ -38,17 +38,19 @@ func NewHealthPingResult(cap int, validity time.Duration) *HealthPingRTTS {
 
 // Get gets statistics of the HealthPingRTTS
 func (h *HealthPingRTTS) Get() *HealthPingStats {
-	return h.getStatistics()
+	return h.getStatistics(time.Now())
 }
 
 // GetWithCache get statistics and write cache for next call
 // Make sure use Mutex.Lock() before calling it, RWMutex.RLock()
 // is not an option since it writes cache
 func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
-	lastPutAt := h.rtts[h.idx].time
+	if len(h.rtts) == 0 {
+		return &HealthPingStats{}
+	}
 	now := time.Now()
-	if h.stats == nil || h.lastUpdateAt.Before(lastPutAt) || h.findOutdated(now) >= 0 {
-		h.stats = h.getStatistics()
+	if h.stats == nil || h.findOutdated(now) >= 0 {
+		h.stats = h.getStatistics(now)
 		h.lastUpdateAt = now
 	}
 	return h.stats
@@ -67,6 +69,7 @@ func (h *HealthPingRTTS) Put(d time.Duration) {
 	now := time.Now()
 	h.rtts[h.idx].time = now
 	h.rtts[h.idx].value = d
+	h.stats = nil // A new sample can share the previous read's clock tick.
 }
 
 func (h *HealthPingRTTS) calcIndex(step int) int {
@@ -78,7 +81,7 @@ func (h *HealthPingRTTS) calcIndex(step int) int {
 	return idx
 }
 
-func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
+func (h *HealthPingRTTS) getStatistics(now time.Time) *HealthPingStats {
 	stats := &HealthPingStats{}
 	stats.Fail = 0
 	stats.Max = 0
@@ -88,7 +91,7 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
 	validRTTs := make([]time.Duration, 0)
 	for _, rtt := range h.rtts {
 		switch {
-		case rtt.value == rttUntested || time.Since(rtt.time) > h.validity:
+		case rtt.value == rttUntested || now.Sub(rtt.time) > h.validity:
 			continue
 		case rtt.value == rttFailed:
 			stats.Fail++
@@ -109,7 +112,8 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
 		stats.Min = 0
 		return stats
 	}
-	stats.Average = time.Duration(int(sum) / cnt)
+	// Keep the nanosecond sum in 64 bits, including on 32-bit Android.
+	stats.Average = sum / time.Duration(cnt)
 	var std float64
 	if cnt < 2 {
 		// no enough data for standard deviation, we assume it's half of the average rtt

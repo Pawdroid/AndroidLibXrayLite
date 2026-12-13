@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -133,15 +134,21 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
-
 	m.tagsCache = &sync.Map{}
 
+	// Once unregistered, this outbound will never be visited by Manager.Close.
+	// Only regular handlers own transport clients. Commander, metrics and
+	// reverse handlers manage their listeners independently.
+	removed, _ := m.taggedHandler[tag].(*Handler)
 	delete(m.taggedHandler, tag)
 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
 		m.defaultHandler = nil
 	}
+	m.access.Unlock()
 
+	if removed != nil {
+		removed.streamSettings.CloseDialerClients()
+	}
 	return nil
 }
 
@@ -163,12 +170,19 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 // Select implements outbound.HandlerSelector.
 func (m *Manager) Select(selectors []string) []string {
 	key := strings.Join(selectors, ",")
-	if cache, ok := m.tagsCache.Load(key); ok {
-		return cache.([]string)
-	}
+	// A literal comma would make a prefix indistinguishable from multiple
+	// prefixes. No selectors also differs from a single empty (match-all) one.
+	cacheable := strings.Count(key, ",") == len(selectors)-1
 
+	// Add/Remove replace the map itself. Keep lookup and publication in the
+	// same read section as the handlers, including on a cache hit.
 	m.access.RLock()
 	defer m.access.RUnlock()
+	if cacheable {
+		if cache, ok := m.tagsCache.Load(key); ok {
+			return slices.Clone(cache.([]string))
+		}
+	}
 
 	tags := make([]string, 0, len(selectors))
 
@@ -182,7 +196,10 @@ func (m *Manager) Select(selectors []string) []string {
 	}
 
 	sort.Strings(tags)
-	m.tagsCache.Store(key, tags)
+	if cacheable {
+		// Callers may sort or otherwise modify their own selection.
+		m.tagsCache.Store(key, slices.Clone(tags))
+	}
 
 	return tags
 }

@@ -27,9 +27,9 @@ import (
 // The running core owns that state. What gets installed is a thin layer over the owner's DNS
 // client and outbound manager that also serves the live measurement instances without handing
 // them the state: a measurement's dialerProxy tags are rewritten into a scope that only this layer
-// resolves (to that measurement's own outbounds), and the server addresses its config pins in DNS
-// hosts answer lookups while it runs. With no core running, the newest instance backs the layer,
-// as core.New left it.
+// resolves (to that measurement's own outbounds). DNS pins are attached only to the measurement
+// instance that supplied them, never to the global DNS client. With no core running, the newest
+// instance backs the layer, as core.New left it.
 var (
 	systemDialerMu    sync.Mutex
 	systemDialerOwner *core.Instance // the running core
@@ -76,7 +76,11 @@ func newMeasurementInstance(config *core.Config, dnsApp *serial.TypedMessage) (i
 	systemDialerMu.Lock()
 	defer systemDialerMu.Unlock()
 
-	inst, err = core.New(config)
+	ctx := context.Background()
+	if len(scope.hosts) > 0 {
+		ctx = internet.ContextWithDialerPins(ctx, measurementPins(scope.name))
+	}
+	inst, err = core.NewWithContext(ctx, config)
 	if err != nil {
 		installSystemDialerLocked(nil)
 		return nil, nil, err
@@ -115,7 +119,7 @@ func installSystemDialerLocked(candidate *core.Instance) {
 		dnsClient, _ = systemDialerBase.GetFeature(dns.ClientType()).(dns.Client)
 		obm, _ = systemDialerBase.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	}
-	internet.OverrideSystemDialer(&scopedDNSClient{base: dnsClient}, &scopedOutboundManager{base: obm})
+	internet.OverrideSystemDialer(dnsClient, &scopedOutboundManager{base: obm})
 }
 
 // scopeDialerProxies rewrites each outbound's sockopt.dialerProxy into scope, so the system
@@ -141,8 +145,7 @@ func scopeDialerProxies(outbounds []*core.OutboundHandlerConfig, scope string) {
 
 // pinnedHosts returns the full-domain IP hosts of a DNS section that does nothing but pin hosts,
 // which is how the app pins speed-test server addresses. A DNS section with its own name servers
-// was never applied to measurements and still is not: its hosts would be served to the running
-// core's lookups too while the measurement runs.
+// is still excluded: measurements do not start a DNS app or its configured resolvers.
 func pinnedHosts(dnsApp *serial.TypedMessage) map[string][]net.IP {
 	if dnsApp == nil {
 		return nil
@@ -192,24 +195,26 @@ func measurementHandler(tag string) outbound.Handler {
 	return scope.obm.GetHandler(rest[slash+1:])
 }
 
-func pinnedMeasurementIPs(domain string, option dns.IPOption) []net.IP {
-	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
-	var ips []net.IP
-	measurementScopes.Range(func(_, value any) bool {
+// Keep only the scope name in transport callbacks. A late dial after release cannot
+// pin a stale address, retain a closed core, or borrow a concurrent measurement's hosts.
+func measurementPins(name string) internet.DialerPins {
+	return func(domain string, option dns.IPOption) []net.IP {
+		value, ok := measurementScopes.Load(name)
+		if !ok {
+			return nil
+		}
+		domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+		var ips []net.IP
 		for _, ip := range value.(*measurementScope).hosts[domain] {
 			if isIPv4 := ip.To4() != nil; (isIPv4 && option.IPv4Enable) || (!isIPv4 && option.IPv6Enable) {
 				ips = append(ips, ip)
 			}
 		}
-		return len(ips) == 0
-	})
-	return ips
+		return ips
+	}
 }
 
-var (
-	errNoOutboundManager = errors.New("no outbound manager for the system dialer")
-	errNoDNSClient       = errors.New("no DNS client for the system dialer")
-)
+var errNoOutboundManager = errors.New("no outbound manager for the system dialer")
 
 // scopedOutboundManager is the system dialer's outbound manager (only GetHandler is used there).
 type scopedOutboundManager struct {
@@ -256,24 +261,4 @@ func (m *scopedOutboundManager) ListHandlers(ctx context.Context) []outbound.Han
 		return nil
 	}
 	return m.base.ListHandlers(ctx)
-}
-
-// scopedDNSClient is the system dialer's DNS client: a live measurement's pinned server addresses
-// first, then the base instance's DNS client.
-type scopedDNSClient struct {
-	base dns.Client
-}
-
-func (c *scopedDNSClient) Type() interface{} { return dns.ClientType() }
-func (c *scopedDNSClient) Start() error      { return nil }
-func (c *scopedDNSClient) Close() error      { return nil }
-
-func (c *scopedDNSClient) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	if ips := pinnedMeasurementIPs(domain, option); len(ips) > 0 {
-		return ips, 10, nil // the TTL xray gives static hosts
-	}
-	if c.base == nil {
-		return nil, 0, errNoDNSClient
-	}
-	return c.base.LookupIP(domain, option)
 }

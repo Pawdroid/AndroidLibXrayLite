@@ -8,6 +8,2386 @@
 +# Preserve files that are tracked upstream when this module is copied as a local snapshot.
 +!/main/distro/debug/debug.go
 +!/common/buf/data/test_MultiBufferReadAllToByte.dat
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -3,11 +3,11 @@
+ import (
+ 	"context"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/app/observatory"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+-	"github.com/xtls/xray-core/common/signal/done"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/extension"
+ 	"github.com/xtls/xray-core/features/outbound"
+@@ -22,7 +22,8 @@
+ 	statusLock sync.Mutex
+ 	hp         *HealthPing
+ 
+-	finished *done.Instance
++	started bool
++	closed  bool
+ 
+ 	ohm outbound.Manager
+ }
+@@ -39,21 +40,24 @@
+ 	var result []*observatory.OutboundStatus
+ 	o.hp.access.Lock()
+ 	defer o.hp.access.Unlock()
++	// Use one expiry boundary for every outbound and every field in this snapshot.
++	now := time.Now()
+ 	for name, value := range o.hp.Results {
++		stats := value.getStatistics(now)
+ 		status := observatory.OutboundStatus{
+-			Alive:           value.getStatistics().All != value.getStatistics().Fail,
+-			Delay:           value.getStatistics().Average.Milliseconds(),
++			Alive:           stats.All > stats.Fail, // A valid sub-millisecond RTT also rounds to zero.
++			Delay:           stats.Average.Milliseconds(),
+ 			LastErrorReason: "",
+ 			OutboundTag:     name,
+ 			LastSeenTime:    0,
+ 			LastTryTime:     0,
+ 			HealthPing: &observatory.HealthPingMeasurementResult{
+-				All:       int64(value.getStatistics().All),
+-				Fail:      int64(value.getStatistics().Fail),
+-				Deviation: int64(value.getStatistics().Deviation),
+-				Average:   int64(value.getStatistics().Average),
+-				Max:       int64(value.getStatistics().Max),
+-				Min:       int64(value.getStatistics().Min),
++				All:       int64(stats.All),
++				Fail:      int64(stats.Fail),
++				Deviation: int64(stats.Deviation),
++				Average:   int64(stats.Average),
++				Max:       int64(stats.Max),
++				Min:       int64(stats.Min),
+ 			},
+ 		}
+ 		result = append(result, &status)
+@@ -66,8 +70,13 @@
+ }
+ 
+ func (o *Observer) Start() error {
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	if o.closed || o.started {
++		return nil
++	}
+ 	if o.config != nil && len(o.config.SubjectSelector) != 0 {
+-		o.finished = done.New()
++		o.started = true
+ 		o.hp.StartScheduler(func() ([]string, error) {
+ 			hs, ok := o.ohm.(outbound.HandlerSelector)
+ 			if !ok {
+@@ -82,9 +91,15 @@
+ }
+ 
+ func (o *Observer) Close() error {
+-	if o.finished != nil {
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	if o.closed {
++		return nil
++	}
++	o.closed = true
++	// A manual Check can be in progress without a scheduler or subject selector.
++	if o.hp != nil {
+ 		o.hp.StopScheduler()
+-		return o.finished.Close()
+ 	}
+ 	return nil
+ }
+--- /dev/null
++++ b/app/observatory/burst/burstobserver_test.go
+@@ -0,0 +1,105 @@
++package burst
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/app/router"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/outbound"
++)
++
++func TestLeastLoadSampleExpiryAndRecovery(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		samples := NewHealthPingResult(2, 2*time.Second)
++		other := NewHealthPingResult(2, time.Hour)
++		other.Put(20 * time.Millisecond)
++		hp := NewHealthPing(t.Context(), nil, nil)
++		hp.Results = map[string]*HealthPingRTTS{"fast": samples, "other": other}
++		o := &Observer{hp: hp}
++		instance := new(core.Instance)
++		if err := instance.AddFeature(o); err != nil {
++			t.Fatal(err)
++		}
++		defer instance.Close()
++		strategy := router.NewLeastLoadStrategy(&router.StrategyLeastLoadConfig{})
++		strategy.InjectContext(context.WithValue(t.Context(), core.XrayKey(1), instance))
++
++		check := func(all, failed int, average time.Duration) {
++			t.Helper()
++			stats := samples.GetWithCache()
++			if stats.All != all || stats.Fail != failed || stats.Average != average {
++				t.Fatalf("unexpected cached statistics: %+v", stats)
++			}
++			want := "other"
++			if all > failed {
++				want = "fast"
++			}
++			if got := strategy.PickOutbound([]string{"fast", "other"}); got != want {
++				t.Fatalf("selected %q, want %q for %+v", got, want, stats)
++			}
++		}
++		check(0, 0, 0)
++		samples.Put(250 * time.Microsecond) // Real success, reported as 0 ms.
++		check(1, 0, 250*time.Microsecond)
++		time.Sleep(time.Second)
++		samples.Put(rttFailed)
++		check(2, 1, 250*time.Microsecond)
++		time.Sleep(time.Second)
++		check(2, 1, 250*time.Microsecond) // Exact validity boundary is inclusive.
++		time.Sleep(time.Nanosecond)
++		check(1, 1, 0)
++		time.Sleep(time.Second)
++		check(0, 0, 0)
++		samples.Put(100 * time.Microsecond)
++		check(1, 0, 100*time.Microsecond)
++		samples.Put(rttFailed) // Same clock tick as the cached result.
++		check(2, 1, 100*time.Microsecond)
++		samples.Put(0) // Even an exact zero duration is distinct from an empty window.
++		check(2, 1, 0)
++	})
++}
++
++func TestBurstExpirySnapshotNeverPromotesFailedSample(t *testing.T) {
++	// Either side of expiry is valid. Mixing the two sides would make a failed
++	// probe (All=1, Fail=1) look alive (All=1, Fail=0) with a perfect delay.
++	samples := NewHealthPingResult(1, time.Second)
++	samples.Put(rttFailed)
++	o := &Observer{hp: &HealthPing{Results: map[string]*HealthPingRTTS{"a": samples, "b": samples}}}
++	for offset := time.Duration(0); offset < 4*time.Microsecond; offset += 5 * time.Nanosecond {
++		samples.rtts[0].time = time.Now().Add(offset - samples.validity)
++		result := o.createResult()
++		for _, s := range result {
++			if s.Alive || s.HealthPing.All != s.HealthPing.Fail || s.HealthPing.All != result[0].HealthPing.All {
++				t.Fatalf("inconsistent expiry snapshot: %v", result)
++			}
++		}
++	}
++}
++
++type emptyBurstSelector struct{ outbound.Manager }
++
++func (emptyBurstSelector) Select([]string) []string { return nil }
++
++func TestBurstObserverCloseWithoutSchedulerAndDuringStart(t *testing.T) {
++	hp := NewHealthPing(t.Context(), nil, nil)
++	o := &Observer{hp: hp}
++	if err := o.Close(); err != nil || hp.ctx.Err() != context.Canceled {
++		t.Fatalf("manual checks must be cancelled even before Start: %v, %v", err, hp.ctx.Err())
++	}
++
++	hp = NewHealthPing(t.Context(), nil, nil)
++	o = &Observer{hp: hp, ohm: emptyBurstSelector{}, config: &Config{SubjectSelector: []string{"test-"}}}
++	var wg sync.WaitGroup
++	for range 8 {
++		wg.Go(func() { _ = o.Start() })
++		wg.Go(func() { _ = o.Close() })
++	}
++	wg.Wait()
++	if err := o.Start(); err != nil || hp.ctx.Err() != context.Canceled || hp.ticker != nil {
++		t.Fatalf("closed observer was restarted: %v, %v", err, hp.ctx.Err())
++	}
++}
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -5,7 +5,6 @@
+ 	"fmt"
+ 	"strings"
+ 	"sync"
+-	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/dice"
+@@ -27,7 +26,7 @@
+ type HealthPing struct {
+ 	ctx           context.Context
+ 	cancelCtx     context.CancelFunc
+-	cancelPending atomic.Pointer[context.CancelFunc]
++	schedulerLock sync.Mutex
+ 	dispatcher    routing.Dispatcher
+ 	access        sync.Mutex
+ 	ticker        *time.Ticker
+@@ -89,15 +88,21 @@
+ 
+ // StartScheduler implements the HealthChecker
+ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
+-	if h.ticker != nil {
++	h.schedulerLock.Lock()
++	defer h.schedulerLock.Unlock()
++	if h.ticker != nil || h.ctx.Err() != nil {
+ 		return
+ 	}
+ 	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
++	start := time.Now()
+ 	ticker := time.NewTicker(interval)
+ 	h.ticker = ticker
+ 
+ 	// init run to get a fast check result
+ 	go func() {
++		if h.ctx.Err() != nil {
++			return
++		}
+ 		tags, err := selector()
+ 		if err != nil {
+ 			errors.LogWarning(h.ctx, "error select outbounds for initial health check: ", err)
+@@ -107,26 +112,32 @@
+ 	}()
+ 
+ 	go func() {
+-		for {
+-			go func() {
+-				tags, err := selector()
+-				if err != nil {
+-					errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)
+-					return
+-				}
+-				subCtx, cancel := context.WithCancel(h.ctx)
+-				old := h.cancelPending.Swap(&cancel)
+-				if old != nil {
+-					errors.LogDebug(h.ctx, "scheduled health check not finished before next round, canceling previous one")
+-					(*old)()
+-				}
+-				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
+-				h.cancelPending.CompareAndSwap(&cancel, nil)
+-				h.Cleanup(tags)
+-			}()
++		defer ticker.Stop()
++		// Select has no cancellation API. Allow one stuck selector without
++		// letting subsequent ticks create an unbounded number of goroutines.
++		slots := make(chan struct{}, 2)
++		for h.ctx.Err() == nil {
++			end := start.Add(interval)
++			round, cancel := context.WithDeadline(h.ctx, end)
++			if tags, ok := h.selectRound(round, selector, slots); ok && time.Now().Before(end) {
++				window := h.Settings.probeWindow(time.Until(end))
++				if window == 0 {
++					// This round cannot fit the full timeout. Keep the parent
++					// stop signal, but don't truncate these probes on a tick.
++					round = h.ctx
++				}
++				h.doCheck(round, tags, window, h.Settings.SamplingCount)
++				h.cleanup(round, tags)
++			}
++			cancel()
++			// If a custom timeout exceeds the period, let the current probes
++			// finish instead of always cancelling them just before timeout.
++			// Only this goroutine starts rounds, so missed ticks cannot overlap.
+ 			select {
+-			case <-ticker.C:
+-				continue
++			case start = <-ticker.C:
++				if elapsed := time.Since(start); elapsed >= interval {
++					start = start.Add(elapsed - elapsed%interval)
++				}
+ 			case <-h.ctx.Done():
+ 				return
+ 			}
+@@ -134,19 +145,70 @@
+ 	}()
+ }
+ 
+-// StopScheduler implements the HealthChecker
++func (h *HealthPing) selectRound(ctx context.Context, selector func() ([]string, error), slots chan struct{}) ([]string, bool) {
++	select {
++	case slots <- struct{}{}:
++	default:
++		return nil, false
++	}
++	selected := make(chan []string, 1)
++	go func() {
++		defer func() { <-slots }()
++		if ctx.Err() != nil {
++			return
++		}
++		tags, err := selector()
++		if err != nil {
++			if ctx.Err() == nil {
++				errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)
++			}
++			close(selected)
++			return
++		}
++		selected <- tags
++	}()
++	select {
++	case tags, ok := <-selected:
++		return tags, ok && ctx.Err() == nil
++	case <-ctx.Done():
++		return nil, false
++	}
++}
++
++// Leave room for the outbound, optional direct recheck and result delivery.
++// Subtract separately so a very large custom timeout cannot overflow.
++func (s *HealthPingSettings) probeWindow(remaining time.Duration) time.Duration {
++	const settle = 250 * time.Millisecond
++	if remaining <= settle {
++		return 0
++	}
++	remaining -= settle
++	if remaining <= s.Timeout {
++		return 0
++	}
++	remaining -= s.Timeout
++	if s.Connectivity != "" {
++		return max(0, remaining-s.Timeout)
++	}
++	return remaining
++}
++
++// StopScheduler also cancels manual checks that began before the scheduler.
+ func (h *HealthPing) StopScheduler() {
+-	if h.ticker == nil {
+-		return
+-	}
+-	h.ticker.Stop()
+-	h.ticker = nil
+-	h.cancelCtx()
++	h.schedulerLock.Lock()
++	defer h.schedulerLock.Unlock()
++	if h.ticker != nil {
++		h.ticker.Stop()
++		h.ticker = nil
++	}
++	if h.cancelCtx != nil {
++		h.cancelCtx()
++	}
+ }
+ 
+ // Check implements the HealthChecker
+ func (h *HealthPing) Check(tags []string) error {
+-	if len(tags) == 0 {
++	if len(tags) == 0 || h.ctx.Err() != nil {
+ 		return nil
+ 	}
+ 	errors.LogInfo(h.ctx, "perform one-time health check for tags ", tags)
+@@ -164,41 +226,60 @@
+ // cancel ctx will stop all pending checks
+ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.Duration, rounds int) {
+ 	count := len(tags) * rounds
+-	if count == 0 {
++	if count == 0 || ctx.Err() != nil {
+ 		return
+ 	}
+ 	ch := make(chan *rtt, count)
+ 	timers := make([]*time.Timer, 0, count)
+-	for _, tag := range tags {
+-		handler := tag
+-		client := newPingClient(
+-			h.ctx,
+-			h.dispatcher,
+-			h.Settings.Destination,
+-			h.Settings.Timeout,
+-			handler,
+-		)
++	defer func() {
++		for _, timer := range timers {
++			timer.Stop()
++		}
++	}()
++	latestStart := time.Now().Add(duration)
++	for _, handler := range tags {
+ 		for i := 0; i < rounds; i++ {
++			if ctx.Err() != nil {
++				return
++			}
+ 			delay := time.Duration(0)
+-			if duration > 0 {
+-				delay = time.Duration(dice.RollInt63n(int64(duration)))
++			if window := time.Until(latestStart); window > 0 {
++				delay = time.Duration(dice.RollInt63n(int64(window)))
+ 			}
+ 			timers = append(timers, time.AfterFunc(delay, func() {
+-				errors.LogDebug(h.ctx, "checking ", handler)
++				if ctx.Err() != nil {
++					return
++				}
++				// Each timer needs its own deadline, measured from the actual
++				// probe, and shared by the HTTP request and the Xray dialer.
++				probeCtx, cancel := context.WithTimeout(ctx, h.Settings.Timeout)
++				client := newPingClient(probeCtx, h.dispatcher, h.Settings.Destination, h.Settings.Timeout, handler)
+ 				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
++				cancel()
++				if ctx.Err() != nil {
++					return
++				}
+ 				if err == nil {
+ 					ch <- &rtt{
+ 						handler: handler,
+-						value:   delay,
++						// A successful probe can finish within one clock tick.
++						// Zero is reserved for the network-down sentinel below.
++						value: max(delay, time.Nanosecond),
+ 					}
+ 					return
+ 				}
+-				if !h.checkConnectivity() {
++				if !h.checkConnectivity(ctx) {
++					if ctx.Err() != nil {
++						return
++					}
+ 					errors.LogWarning(h.ctx, "network is down")
+ 					ch <- &rtt{
+ 						handler: handler,
+ 						value:   0,
+ 					}
++					return
++				}
++				if ctx.Err() != nil {
+ 					return
+ 				}
+ 				errors.LogWarning(h.ctx, fmt.Sprintf(
+@@ -219,12 +300,9 @@
+ 		case rtt := <-ch:
+ 			if rtt.value > 0 {
+ 				// should not put results when network is down
+-				h.PutResult(rtt.handler, rtt.value)
++				h.putResult(ctx, rtt.handler, rtt.value)
+ 			}
+ 		case <-ctx.Done():
+-			for _, timer := range timers {
+-				timer.Stop()
+-			}
+ 			return
+ 		}
+ 	}
+@@ -232,8 +310,15 @@
+ 
+ // PutResult put a ping rtt to results
+ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
++	h.putResult(h.ctx, tag, rtt)
++}
++
++func (h *HealthPing) putResult(ctx context.Context, tag string, rtt time.Duration) {
+ 	h.access.Lock()
+ 	defer h.access.Unlock()
++	if ctx != nil && ctx.Err() != nil {
++		return
++	}
+ 	if h.Results == nil {
+ 		h.Results = make(map[string]*HealthPingRTTS)
+ 	}
+@@ -253,8 +338,15 @@
+ // Cleanup removes results of removed handlers,
+ // tags should be all valid tags of the Balancer now
+ func (h *HealthPing) Cleanup(tags []string) {
++	h.cleanup(h.ctx, tags)
++}
++
++func (h *HealthPing) cleanup(ctx context.Context, tags []string) {
+ 	h.access.Lock()
+ 	defer h.access.Unlock()
++	if ctx != nil && ctx.Err() != nil {
++		return
++	}
+ 	for tag := range h.Results {
+ 		found := false
+ 		for _, v := range tags {
+@@ -271,7 +363,7 @@
+ 
+ // checkConnectivity checks the network connectivity, it returns
+ // true if network is good or "connectivity check url" not set
+-func (h *HealthPing) checkConnectivity() bool {
++func (h *HealthPing) checkConnectivity(ctx context.Context) bool {
+ 	if h.Settings.Connectivity == "" {
+ 		return true
+ 	}
+@@ -279,6 +371,7 @@
+ 		h.Settings.Connectivity,
+ 		h.Settings.Timeout,
+ 	)
++	tester.ctx = ctx
+ 	if _, err := tester.MeasureDelay(h.Settings.HttpMethod); err != nil {
+ 		return false
+ 	}
+--- /dev/null
++++ b/app/observatory/burst/healthping_lifecycle_test.go
+@@ -0,0 +1,262 @@
++package burst
++
++import (
++	"bufio"
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	vnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport/internet/tagged"
++)
++
++func TestHealthPingStopsInFlightRequest(t *testing.T) {
++	for _, action := range []string{"stop", "replace-round", "timeout"} {
++		t.Run(action, func(t *testing.T) {
++			client, server := net.Pipe()
++			defer client.Close()
++			defer server.Close()
++			previous := tagged.Dialer
++			defer func() { tagged.Dialer = previous }()
++			dialed := make(chan context.Context, 1)
++			tagged.Dialer = func(ctx context.Context, _ routing.Dispatcher, _ vnet.Destination, _ string) (net.Conn, error) {
++				dialed <- ctx
++				return client, nil
++			}
++			timeout := 30 * time.Second
++			if action == "timeout" {
++				timeout = 120 * time.Millisecond
++			}
++			h := NewHealthPing(context.Background(), nil, &HealthPingConfig{
++				Destination: "http://127.0.0.1/probe", Timeout: int64(timeout),
++			})
++			defer h.StopScheduler()
++			round, cancel := context.WithCancel(h.ctx)
++			defer cancel()
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				h.doCheck(round, []string{"proxy"}, 0, 1)
++			}()
++			server.SetDeadline(time.Now().Add(2 * time.Second))
++			request, err := http.ReadRequest(bufio.NewReader(server))
++			if err != nil {
++				t.Fatal(err)
++			}
++			request.Body.Close()
++			dialCtx := <-dialed
++			switch action {
++			case "stop":
++				// No scheduler has been started, just like a manual Check.
++				h.StopScheduler()
++			case "replace-round":
++				cancel()
++			}
++			select {
++			case <-done:
++			case <-time.After(time.Second):
++				t.Fatal("health check remained active")
++			}
++			if _, err := server.Read(make([]byte, 1)); err != io.EOF || dialCtx.Err() == nil {
++				t.Fatalf("connection not released: read error=%v dial error=%v", err, dialCtx.Err())
++			}
++			if action == "timeout" {
++				if h.Results["proxy"] == nil || h.Results["proxy"].Get().Fail != 1 {
++					t.Fatal("a real timeout must remain a failure")
++				}
++			} else if len(h.Results) != 0 {
++				t.Fatal("a canceled request must not penalize the outbound")
++			}
++		})
++	}
++}
++
++func TestHealthPingCancelsConnectivityCheck(t *testing.T) {
++	previous := http.DefaultTransport
++	defer func() { http.DefaultTransport = previous }()
++	started := make(chan struct{})
++	http.DefaultTransport = probeTransport(func(req *http.Request) (*http.Response, error) {
++		close(started)
++		<-req.Context().Done()
++		return nil, req.Context().Err()
++	})
++	h := NewHealthPing(context.Background(), nil, &HealthPingConfig{
++		Connectivity: "http://127.0.0.1/connectivity", Timeout: int64(30 * time.Second),
++	})
++	defer h.StopScheduler()
++	result := make(chan bool, 1)
++	go func() { result <- h.checkConnectivity(h.ctx) }()
++	select {
++	case <-started:
++	case <-time.After(time.Second):
++		t.Fatal("connectivity check never started")
++	}
++	h.StopScheduler()
++	select {
++	case ok := <-result:
++		if ok {
++			t.Fatal("canceled connectivity check succeeded")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("stop did not cancel the direct connectivity check")
++	}
++}
++
++func TestHealthPingCanceledRoundCannotOverwriteNewerResults(t *testing.T) {
++	h := NewHealthPing(context.Background(), nil, nil)
++	defer h.StopScheduler()
++	old, cancel := context.WithCancel(h.ctx)
++	cancel()
++	h.PutResult("kept", 75*time.Millisecond)
++	h.putResult(old, "kept", rttFailed)
++	h.cleanup(old, []string{"removed"})
++	if r := h.Results["kept"]; r == nil || r.Get().Fail != 0 || r.Get().All != 1 {
++		t.Fatal("a canceled round changed newer results")
++	}
++}
++
++func TestHealthPingConcurrentStartStop(t *testing.T) {
++	h := NewHealthPing(context.Background(), nil, nil)
++	var group sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		group.Go(func() { h.StartScheduler(func() ([]string, error) { return nil, nil }) })
++		group.Go(h.StopScheduler)
++	}
++	group.Wait()
++	if h.ctx.Err() == nil || h.ticker != nil {
++		t.Fatal("scheduler survived shutdown")
++	}
++}
++
++func TestProbeWindowReservesTimeoutAndConnectivity(t *testing.T) {
++	s := HealthPingSettings{Timeout: 30 * time.Second}
++	for _, test := range []struct {
++		remaining time.Duration
++		direct    bool
++		want      time.Duration
++	}{
++		{10 * time.Minute, false, 570*time.Second - 250*time.Millisecond},
++		{10 * time.Minute, true, 540*time.Second - 250*time.Millisecond},
++		{40 * time.Second, false, 10*time.Second - 250*time.Millisecond},
++		{40 * time.Second, true, 0},
++		{30 * time.Second, false, 0},
++		{-time.Second, true, 0},
++	} {
++		s.Connectivity = ""
++		if test.direct {
++			s.Connectivity = "http://127.0.0.1/connectivity"
++		}
++		if got := s.probeWindow(test.remaining); got != test.want {
++			t.Fatalf("remaining=%v direct=%v got %v want %v", test.remaining, test.direct, got, test.want)
++		}
++	}
++	s.Timeout = time.Duration(1<<63 - 1)
++	if got := s.probeWindow(time.Minute); got != 0 {
++		t.Fatalf("large timeout overflowed the probe window: %v", got)
++	}
++}
++
++func TestHealthPingLateSelectorIsDiscardedAndBounded(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		h := NewHealthPing(t.Context(), nil, nil)
++		defer h.StopScheduler()
++		slots := make(chan struct{}, 2)
++		release := make(chan struct{})
++		defer close(release)
++		blocked := func() ([]string, error) { <-release; return []string{"stale"}, nil }
++		run := func(selector func() ([]string, error)) bool {
++			ctx, cancel := context.WithTimeout(h.ctx, time.Second)
++			defer cancel()
++			_, ok := h.selectRound(ctx, selector, slots)
++			return ok
++		}
++		fast := func() ([]string, error) { return []string{"active"}, nil }
++		if run(blocked) || !run(fast) {
++			t.Fatal("a blocked selector must not prevent the next round")
++		}
++		synctest.Wait()
++		if run(blocked) || run(fast) || len(slots) != cap(slots) {
++			t.Fatal("selector admission was not bounded")
++		}
++	})
++}
++
++// Exercise real net/http over an in-memory pipe. The virtual clock allows an
++// exact 0ns round trip and a probe lasting longer than a complete period.
++func TestScheduledProbeTiming(t *testing.T) {
++	for _, latency := range []time.Duration{0, 13 * time.Second} {
++		t.Run(latency.String(), func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				var dials atomic.Int32
++				prev := tagged.Dialer
++				defer func() { tagged.Dialer = prev }()
++				tagged.Dialer = func(ctx context.Context, _ routing.Dispatcher, _ vnet.Destination, _ string) (net.Conn, error) {
++					dials.Add(1)
++					client, server := net.Pipe()
++					go func() {
++						defer server.Close()
++						request, err := http.ReadRequest(bufio.NewReader(server))
++						if err != nil {
++							return
++						}
++						request.Body.Close()
++						if latency > 0 {
++							select {
++							case <-ctx.Done():
++								return
++							case <-time.After(latency):
++							}
++						}
++						io.WriteString(server, "HTTP/1.1 204 No Content\r\n\r\n")
++					}()
++					return client, nil
++				}
++				h := NewHealthPing(t.Context(), nil, &HealthPingConfig{
++					Destination: "http://127.0.0.1/probe", Interval: int64(10 * time.Second),
++					SamplingCount: 1, Timeout: int64(15 * time.Second),
++				})
++				defer h.StopScheduler()
++				var selected atomic.Int32
++				h.StartScheduler(func() ([]string, error) {
++					// The immediate check and first scheduled selector don't
++					// participate. Exercise the following periodic round.
++					if selected.Add(1) <= 2 {
++						return nil, nil
++					}
++					return []string{"proxy"}, nil
++				})
++				synctest.Wait()
++				time.Sleep(10 * time.Second)
++				synctest.Wait()
++				if latency > 0 {
++					time.Sleep(10 * time.Second)
++					synctest.Wait()
++					if dials.Load() != 1 {
++						t.Fatalf("overlapping scheduled probes: %d", dials.Load())
++					}
++					time.Sleep(latency - 10*time.Second)
++					synctest.Wait()
++				}
++				h.StopScheduler()
++				synctest.Wait()
++				h.access.Lock()
++				defer h.access.Unlock()
++				r := h.Results["proxy"]
++				if r == nil {
++					t.Fatal("successful probe was discarded")
++				}
++				stats := r.Get()
++				if stats.All != 1 || stats.Fail != 0 || stats.Average != max(time.Nanosecond, latency) {
++					t.Fatalf("unexpected report: %+v", stats)
++				}
++			})
++		})
++	}
++}
+--- a/app/observatory/burst/healthping_result.go
++++ b/app/observatory/burst/healthping_result.go
+@@ -38,17 +38,19 @@
+ 
+ // Get gets statistics of the HealthPingRTTS
+ func (h *HealthPingRTTS) Get() *HealthPingStats {
+-	return h.getStatistics()
++	return h.getStatistics(time.Now())
+ }
+ 
+ // GetWithCache get statistics and write cache for next call
+ // Make sure use Mutex.Lock() before calling it, RWMutex.RLock()
+ // is not an option since it writes cache
+ func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
+-	lastPutAt := h.rtts[h.idx].time
++	if len(h.rtts) == 0 {
++		return &HealthPingStats{}
++	}
+ 	now := time.Now()
+-	if h.stats == nil || h.lastUpdateAt.Before(lastPutAt) || h.findOutdated(now) >= 0 {
+-		h.stats = h.getStatistics()
++	if h.stats == nil || h.findOutdated(now) >= 0 {
++		h.stats = h.getStatistics(now)
+ 		h.lastUpdateAt = now
+ 	}
+ 	return h.stats
+@@ -67,6 +69,7 @@
+ 	now := time.Now()
+ 	h.rtts[h.idx].time = now
+ 	h.rtts[h.idx].value = d
++	h.stats = nil // A new sample can share the previous read's clock tick.
+ }
+ 
+ func (h *HealthPingRTTS) calcIndex(step int) int {
+@@ -78,7 +81,7 @@
+ 	return idx
+ }
+ 
+-func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
++func (h *HealthPingRTTS) getStatistics(now time.Time) *HealthPingStats {
+ 	stats := &HealthPingStats{}
+ 	stats.Fail = 0
+ 	stats.Max = 0
+@@ -88,7 +91,7 @@
+ 	validRTTs := make([]time.Duration, 0)
+ 	for _, rtt := range h.rtts {
+ 		switch {
+-		case rtt.value == rttUntested || time.Since(rtt.time) > h.validity:
++		case rtt.value == rttUntested || now.Sub(rtt.time) > h.validity:
+ 			continue
+ 		case rtt.value == rttFailed:
+ 			stats.Fail++
+@@ -109,7 +112,8 @@
+ 		stats.Min = 0
+ 		return stats
+ 	}
+-	stats.Average = time.Duration(int(sum) / cnt)
++	// Keep the nanosecond sum in 64 bits, including on 32-bit Android.
++	stats.Average = sum / time.Duration(cnt)
+ 	var std float64
+ 	if cnt < 2 {
+ 		// no enough data for standard deviation, we assume it's half of the average rtt
+--- a/app/observatory/burst/healthping_result_test.go
++++ b/app/observatory/burst/healthping_result_test.go
+@@ -104,3 +104,23 @@
+ 		t.Errorf("expected: %v, actual: %v", expected, actual)
+ 	}
+ }
++
++func TestLongRTTsKeepNanosecondPrecisionOn32Bit(t *testing.T) {
++	for _, tc := range []struct {
++		values             []time.Duration
++		average, deviation time.Duration
++	}{
++		{[]time.Duration{2500 * time.Millisecond}, 2500 * time.Millisecond, 1250 * time.Millisecond},
++		{[]time.Duration{1200 * time.Millisecond, 1200 * time.Millisecond}, 1200 * time.Millisecond, 0},
++		{[]time.Duration{2200 * time.Millisecond, 2200 * time.Millisecond}, 2200 * time.Millisecond, 0},
++		{[]time.Duration{time.Second, time.Duration(math.MaxInt64), 29 * time.Second}, 15 * time.Second, 14 * time.Second},
++	} {
++		rtts := burst.NewHealthPingResult(len(tc.values), time.Hour)
++		for _, v := range tc.values {
++			rtts.Put(v)
++		}
++		if got := rtts.Get(); got.Average != tc.average || got.Deviation != tc.deviation {
++			t.Errorf("samples %v: average %v, deviation %v", tc.values, got.Average, got.Deviation)
++		}
++	}
++}
+--- a/app/observatory/burst/ping.go
++++ b/app/observatory/burst/ping.go
+@@ -6,6 +6,7 @@
+ 	"net/http"
+ 	"time"
+ 
++	"github.com/xtls/xray-core/app/observatory"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/features/routing"
+@@ -13,30 +14,46 @@
+ )
+ 
+ type pingClient struct {
++	ctx         context.Context
+ 	destination string
+ 	httpClient  *http.Client
+ }
+ 
+ func newPingClient(ctx context.Context, dispatcher routing.Dispatcher, destination string, timeout time.Duration, handler string) *pingClient {
+ 	return &pingClient{
++		ctx:         ctx,
+ 		destination: destination,
+ 		httpClient:  newHTTPClient(ctx, dispatcher, handler, timeout),
+ 	}
+ }
+ 
+ func newDirectPingClient(destination string, timeout time.Duration) *pingClient {
++	client := &http.Client{Timeout: timeout}
++	// Never close idle connections on the shared default transport.
++	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
++		private := tr.Clone()
++		private.DisableKeepAlives = true
++		client.Transport = private
++	}
++	if observatory.IsBuiltinProbeURL(destination) {
++		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	}
+ 	return &pingClient{
++		ctx:         context.Background(),
+ 		destination: destination,
+-		httpClient:  &http.Client{Timeout: timeout},
++		httpClient:  client,
+ 	}
+ }
+ 
+ func newHTTPClient(ctxv context.Context, dispatcher routing.Dispatcher, handler string, timeout time.Duration) *http.Client {
+ 	tr := &http.Transport{
+ 		DisableKeepAlives: true,
+-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+ 			dest, err := net.ParseDestination(network + ":" + addr)
+ 			if err != nil {
++				return nil, err
++			}
++			if err := ctxv.Err(); err != nil {
+ 				return nil, err
+ 			}
+ 			return tagged.Dialer(ctxv, dispatcher, dest, handler)
+@@ -58,15 +75,26 @@
+ 		panic("pingClient not initialized")
+ 	}
+ 
+-	req, err := http.NewRequest(httpMethod, s.destination, nil)
++	// HEAD can return empty headers even when GET serves a sign-in page.
++	if httpMethod == http.MethodHead && observatory.IsBuiltinProbeURL(s.destination) {
++		httpMethod = http.MethodGet
++	}
++	req, err := http.NewRequestWithContext(s.ctx, httpMethod, s.destination, nil)
+ 	if err != nil {
+ 		return rttFailed, err
+ 	}
+ 	utils.TryDefaultHeadersWith(req.Header, "nav")
+ 
++	if tr, ok := s.httpClient.Transport.(*http.Transport); ok {
++		defer tr.CloseIdleConnections()
++	}
+ 	start := time.Now()
+ 	resp, err := s.httpClient.Do(req)
+ 	if err != nil {
++		return rttFailed, err
++	}
++	defer resp.Body.Close()
++	if err := observatory.ValidateProbeResponse(s.destination, resp); err != nil {
+ 		return rttFailed, err
+ 	}
+ 	if httpMethod == http.MethodGet {
+@@ -75,7 +103,6 @@
+ 			return rttFailed, err
+ 		}
+ 	}
+-	resp.Body.Close()
+ 
+ 	return time.Since(start), nil
+ }
+--- /dev/null
++++ b/app/observatory/burst/probe_status_test.go
+@@ -0,0 +1,89 @@
++package burst
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++type probeTransport func(*http.Request) (*http.Response, error)
++
++func (rt probeTransport) RoundTrip(req *http.Request) (*http.Response, error) { return rt(req) }
++
++type probeBody struct {
++	io.Reader
++	closed bool
++}
++
++func (b *probeBody) Close() error { b.closed = true; return nil }
++
++func TestBuiltinProbeStatuses(t *testing.T) {
++	for _, endpoint := range []string{"https://www.google.com/generate_204", "https://www.gstatic.com/generate_204"} {
++		for _, method := range []string{http.MethodHead, http.MethodGet} {
++			for _, tc := range []struct {
++				code   int
++				length int64
++				ok     bool
++			}{
++				{204, 0, true}, {200, 0, true}, {200, 5, false}, {200, -1, false},
++				{301, 0, false}, {302, 0, false}, {307, 0, false}, {403, 0, false}, {503, 0, false},
++			} {
++				client := newDirectPingClient(endpoint, time.Second)
++				body := &probeBody{Reader: strings.NewReader("")}
++				calls := 0
++				client.httpClient.Transport = probeTransport(func(req *http.Request) (*http.Response, error) {
++					calls++
++					if req.Method != http.MethodGet {
++						t.Fatal("built-in probe must check the GET response")
++					}
++					if req.URL.String() != endpoint {
++						t.Fatalf("redirect followed: %s", req.URL.Path)
++					}
++					header := make(http.Header)
++					header.Set("Location", "/redirect")
++					return &http.Response{StatusCode: tc.code, Body: body, Header: header, ContentLength: tc.length, Request: req}, nil
++				})
++				elapsed, err := client.MeasureDelay(method)
++				if (err == nil) != tc.ok || (elapsed != rttFailed) != tc.ok || !body.closed || calls != 1 {
++					t.Errorf("%s %s status %d length %d: err=%v closed=%t calls=%d", endpoint, method, tc.code, tc.length, err, body.closed, calls)
++				}
++			}
++		}
++	}
++}
++
++func TestCustomProbeStatusCompatibility(t *testing.T) {
++	for _, url := range []string{"https://www.google.com/other", "https://www.google.com/generate_204?custom=1", "https://www.google.com.example.org/generate_204", "http://www.gstatic.com/generate_204", "https://example.org/generate_204"} {
++		for _, method := range []string{"GET", "HEAD"} {
++			client := newPingClient(context.Background(), nil, url, time.Second, "proxy")
++			client.httpClient.Transport = probeTransport(func(req *http.Request) (*http.Response, error) {
++				if req.Method != method {
++					t.Fatalf("changed custom method: %s", req.Method)
++				}
++				return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("error")), ContentLength: 5}, nil
++			})
++			if _, err := client.MeasureDelay(method); err != nil {
++				t.Fatalf("custom probe changed: %v", err)
++			}
++		}
++	}
++}
++
++type probeReadError struct{}
++
++func (probeReadError) Read([]byte) (int, error) { return 0, errors.New("read failed") }
++
++func TestCustomReadFailureClosesBody(t *testing.T) {
++	client := newDirectPingClient("https://example.org/", time.Second)
++	body := &probeBody{Reader: probeReadError{}}
++	client.httpClient.Transport = probeTransport(func(*http.Request) (*http.Response, error) {
++		return &http.Response{StatusCode: 200, Body: body, ContentLength: 5}, nil
++	})
++	if _, err := client.MeasureDelay("GET"); err == nil || !body.closed {
++		t.Fatal("failed read must close the body")
++	}
++}
+--- a/app/observatory/explainErrors.go
++++ b/app/observatory/explainErrors.go
+@@ -1,17 +1,19 @@
+ package observatory
+ 
+-import "github.com/xtls/xray-core/common/errors"
++import (
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/common/errors"
++)
+ 
+ type errorCollector struct {
+-	errors *errors.Error
++	latest atomic.Pointer[errors.Error]
+ }
+ 
+ func (e *errorCollector) SubmitError(err error) {
+-	if e.errors == nil {
+-		e.errors = errors.New("underlying connection error").Base(err)
+-		return
+-	}
+-	e.errors = e.errors.Base(errors.New("underlying connection error").Base(err))
++	// Xray can report a late error while the HTTP client is already logging
++	// the previous one. Base mutates its receiver, so publish a fresh snapshot.
++	e.latest.Store(errors.New("underlying connection error").Base(err))
+ }
+ 
+ func newErrorCollector() *errorCollector {
+@@ -19,8 +21,9 @@
+ }
+ 
+ func (e *errorCollector) UnderlyingError() error {
+-	if e.errors == nil {
++	err := e.latest.Load()
++	if err == nil {
+ 		return errors.New("failed to produce report")
+ 	}
+-	return e.errors
++	return err
+ }
+--- a/app/observatory/observatory.go
++++ b/app/observatory/observatory.go
+@@ -1 +1,22 @@
+ package observatory
++
++import (
++	"fmt"
++	"net/http"
++)
++
++// IsBuiltinProbeURL matches only Android's two built-in endpoints. In particular,
++// a user-supplied path, query or port must retain the original observer semantics.
++func IsBuiltinProbeURL(raw string) bool {
++	return raw == "https://www.gstatic.com/generate_204" || raw == "https://www.google.com/generate_204"
++}
++
++// ValidateProbeResponse applies the connected and batch probe success criteria.
++// Don't treat a portal, redirect, or an unknown-length 200 as an empty response.
++func ValidateProbeResponse(destination string, resp *http.Response) error {
++	if !IsBuiltinProbeURL(destination) || resp.StatusCode == http.StatusNoContent ||
++		(resp.StatusCode == http.StatusOK && resp.ContentLength == 0) {
++		return nil
++	}
++	return fmt.Errorf("unexpected probe response: HTTP %d", resp.StatusCode)
++}
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -4,7 +4,6 @@
+ 	"context"
+ 	"net"
+ 	"net/http"
+-	"net/url"
+ 	"slices"
+ 	"sort"
+ 	"sync"
+@@ -15,7 +14,6 @@
+ 	v2net "github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/signal/done"
+-	"github.com/xtls/xray-core/common/task"
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/extension"
+@@ -33,13 +31,17 @@
+ 	status     []*OutboundStatus
+ 
+ 	finished *done.Instance
++	runCtx   context.Context
++	cancel   context.CancelFunc
+ 
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+-	return &ObservationResult{Status: o.status}, nil
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	return &ObservationResult{Status: slices.Clone(o.status)}, nil
+ }
+ 
+ func (o *Observer) Type() interface{} {
+@@ -47,7 +49,9 @@
+ }
+ 
+ func (o *Observer) Start() error {
+-	if o.config != nil && len(o.config.SubjectSelector) != 0 {
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	if o.finished == nil && o.config != nil && len(o.config.SubjectSelector) != 0 {
+ 		o.finished = done.New()
+ 		go o.background()
+ 	}
+@@ -55,67 +59,94 @@
+ }
+ 
+ func (o *Observer) Close() error {
+-	if o.finished != nil {
+-		return o.finished.Close()
+-	}
+-	return nil
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	if o.finished == nil {
++		o.finished = done.New()
++	}
++	if o.cancel != nil {
++		o.cancel()
++	}
++	return o.finished.Close()
++}
++
++func (o *Observer) probeContext() context.Context {
++	o.statusLock.Lock()
++	defer o.statusLock.Unlock()
++	if o.runCtx == nil {
++		o.runCtx, o.cancel = context.WithCancel(o.ctx)
++		if o.finished != nil && o.finished.Done() {
++			o.cancel()
++		}
++	}
++	return o.runCtx
+ }
+ 
+ func (o *Observer) background() {
+-	for !o.finished.Done() {
++	ctx := o.probeContext()
++	sleepTime := time.Second * 10
++	if o.config.ProbeInterval > 0 {
++		sleepTime = time.Duration(o.config.ProbeInterval)
++	}
++	wait := func() bool {
++		timer := time.NewTimer(sleepTime)
++		defer timer.Stop()
++		select {
++		case <-ctx.Done():
++			return false
++		case <-timer.C:
++			return ctx.Err() == nil
++		}
++	}
++	for ctx.Err() == nil {
+ 		hs, ok := o.ohm.(outbound.HandlerSelector)
+ 		if !ok {
+ 			errors.LogInfo(o.ctx, "outbound.Manager is not a HandlerSelector")
+ 			return
+ 		}
+-
+ 		outbounds := hs.Select(o.config.SubjectSelector)
+-
+ 		o.clearRemovedOutbounds(outbounds)
+ 
+-		sleepTime := time.Second * 10
+-		if o.config.ProbeInterval != 0 {
+-			sleepTime = time.Duration(o.config.ProbeInterval)
+-		}
+-
+-		if !o.config.EnableConcurrency {
++		if !o.config.EnableConcurrency && len(outbounds) > 0 {
+ 			sort.Strings(outbounds)
+ 			for _, v := range outbounds {
+ 				result := o.probe(v)
+ 				o.updateStatusForResult(v, &result)
+-				if o.finished.Done() {
++				if !wait() {
+ 					return
+ 				}
+-				time.Sleep(sleepTime)
+ 			}
+ 			continue
+ 		}
+ 
+ 		ch := make(chan struct{}, len(outbounds))
+-
+ 		for _, v := range outbounds {
++			if ctx.Err() != nil {
++				return
++			}
+ 			go func(v string) {
+ 				result := o.probe(v)
+ 				o.updateStatusForResult(v, &result)
+ 				ch <- struct{}{}
+ 			}(v)
+ 		}
+-
+ 		for range outbounds {
+ 			select {
+ 			case <-ch:
+-			case <-o.finished.Wait():
++			case <-ctx.Done():
+ 				return
+ 			}
+ 		}
+-		time.Sleep(sleepTime)
++		if !wait() {
++			return
++		}
+ 	}
+ }
+ 
+ func (o *Observer) clearRemovedOutbounds(outbounds []string) {
+ 	o.statusLock.Lock()
+ 	defer o.statusLock.Unlock()
+-	if len(o.status) == 0 {
++	if len(o.status) == 0 || (o.runCtx != nil && o.runCtx.Err() != nil) {
+ 		return
+ 	}
+ 	var pruned []*OutboundStatus
+@@ -128,35 +159,32 @@
+ }
+ 
+ func (o *Observer) probe(outbound string) ProbeResult {
++	parent := o.probeContext()
++	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
++	defer cancel()
+ 	errorCollectorForRequest := newErrorCollector()
+-
++	trackedCtx := session.TrackedConnectionError(ctx, errorCollectorForRequest)
+ 	httpTransport := http.Transport{
+-		Proxy: func(*http.Request) (*url.URL, error) {
+-			return nil, nil
+-		},
+-		DialContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
+-			var connection net.Conn
+-			taskErr := task.Run(ctx, func() error {
+-				// MUST use Xray's built in context system
+-				dest, err := v2net.ParseDestination(network + ":" + addr)
+-				if err != nil {
+-					return errors.New("cannot understand address").Base(err)
+-				}
+-				trackedCtx := session.TrackedConnectionError(o.ctx, errorCollectorForRequest)
+-				conn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)
+-				if err != nil {
+-					return errors.New("cannot dial remote address ", dest).Base(err)
+-				}
+-				connection = conn
+-				return nil
+-			})
+-			if taskErr != nil {
+-				return nil, errors.New("cannot finish connection").Base(taskErr)
+-			}
+-			return connection, nil
++		DisableKeepAlives: true,
++		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
++			dest, err := v2net.ParseDestination(network + ":" + addr)
++			if err != nil {
++				return nil, errors.New("cannot understand address").Base(err)
++			}
++			// The HTTP transport may detach the dial from request cancellation.
++			// Keep the Xray instance and the deadline of this single probe.
++			if err := trackedCtx.Err(); err != nil {
++				return nil, err
++			}
++			conn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)
++			if err != nil {
++				return nil, errors.New("cannot dial remote address ", dest).Base(err)
++			}
++			return conn, nil
+ 		},
+ 		TLSHandshakeTimeout: time.Second * 5,
+ 	}
++	defer httpTransport.CloseIdleConnections()
+ 	httpClient := &http.Client{
+ 		Transport: &httpTransport,
+ 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+@@ -166,25 +194,33 @@
+ 		Timeout: time.Second * 5,
+ 	}
+ 	var GETTime time.Duration
+-	err := task.Run(o.ctx, func() error {
++	err := func() error {
+ 		startTime := time.Now()
+ 		probeURL := "https://www.google.com/generate_204"
+ 		if o.config.ProbeUrl != "" {
+ 			probeURL = o.config.ProbeUrl
+ 		}
+-		req, _ := http.NewRequest(http.MethodGet, probeURL, nil)
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
++		if err != nil {
++			return errors.New("invalid probe URL")
++		}
+ 		utils.TryDefaultHeadersWith(req.Header, "nav")
+ 		response, err := httpClient.Do(req)
+ 		if err != nil {
+ 			return errors.New("outbound failed to relay connection").Base(err)
+ 		}
+-		if response.Body != nil {
+-			response.Body.Close()
++		defer response.Body.Close()
++		if err := ValidateProbeResponse(probeURL, response); err != nil {
++			return err
+ 		}
+ 		endTime := time.Now()
+ 		GETTime = endTime.Sub(startTime)
+ 		return nil
+-	})
++	}()
++	if parent.Err() != nil {
++		// Stopping the observer is not evidence of a failed route.
++		return ProbeResult{}
++	}
+ 	if err != nil {
+ 		errorMessage := "the outbound " + outbound + " is dead: GET request failed:" + err.Error() + "with outbound handler report underlying connection failed"
+ 		errors.LogInfoInner(o.ctx, errorCollectorForRequest.UnderlyingError(), errorMessage)
+@@ -197,9 +233,14 @@
+ func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
+ 	o.statusLock.Lock()
+ 	defer o.statusLock.Unlock()
++	if o.runCtx != nil && o.runCtx.Err() != nil {
++		return
++	}
+ 	var status *OutboundStatus
+ 	if location := o.findStatusLocationLockHolderOnly(outbound); location != -1 {
+-		status = o.status[location]
++		// Previously delivered observations can still be in use by the router.
++		status = proto.Clone(o.status[location]).(*OutboundStatus)
++		o.status[location] = status
+ 	} else {
+ 		status = &OutboundStatus{}
+ 		o.status = append(o.status, status)
+--- a/app/observatory/observer_test.go
++++ b/app/observatory/observer_test.go
+@@ -1,6 +1,9 @@
+ package observatory
+ 
+-import "testing"
++import (
++	"context"
++	"testing"
++)
+ 
+ func TestObserverUpdateStatusPrunesStaleOutbounds(t *testing.T) {
+ 	observer := &Observer{
+@@ -62,3 +65,57 @@
+ 		t.Fatalf("expected all statuses to be removed, got %d", len(observer.status))
+ 	}
+ }
++
++func TestDeliveredObservationSurvivesLaterFailureAndRecovery(t *testing.T) {
++	obs := &Observer{}
++	read := func() *OutboundStatus {
++		result, err := obs.GetObservation(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		return result.(*ObservationResult).Status[0]
++	}
++	obs.updateStatusForResult("tag", &ProbeResult{Alive: true, Delay: 60})
++	ok := read()
++	obs.updateStatusForResult("tag", &ProbeResult{LastErrorReason: "503"})
++	failed := read()
++	obs.updateStatusForResult("tag", &ProbeResult{Alive: true, Delay: 42})
++	recovered := read()
++	if !ok.Alive || ok.Delay != 60 || failed.Alive || failed.LastErrorReason != "503" || !recovered.Alive || recovered.Delay != 42 {
++		t.Fatal("a subsequent measurement modified a previously delivered status")
++	}
++}
++
++func TestInvalidProbeURLIsAnUnavailableRoute(t *testing.T) {
++	o := &Observer{ctx: context.Background(), config: &Config{ProbeUrl: "http://[invalid"}}
++	if got := o.probe("invalid"); got.Alive || got.LastErrorReason == "" {
++		t.Fatal("malformed probe must not be counted as a working route")
++	}
++}
++
++func TestConcurrentProbeStatusDelivery(t *testing.T) {
++	ctx := context.Background()
++	o := &Observer{}
++	o.updateStatusForResult("proxy", &ProbeResult{Alive: true, Delay: 42})
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for i := 0; i < 500; i++ {
++			o.updateStatusForResult("proxy", &ProbeResult{LastErrorReason: "unavailable"})
++			o.updateStatusForResult("proxy", &ProbeResult{Alive: true, Delay: 42})
++		}
++	}()
++	for i := 0; i < 500; i++ {
++		msg, err := o.GetObservation(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		status := msg.(*ObservationResult).Status[0]
++		if status.Alive && (status.Delay != 42 || status.LastErrorReason != "") ||
++			!status.Alive && status.LastErrorReason != "unavailable" {
++			t.Error("router received a partially updated status")
++			break
++		}
++	}
++	<-done
++}
+--- /dev/null
++++ b/app/observatory/probe_lifecycle_test.go
+@@ -0,0 +1,137 @@
++package observatory
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"sync"
++	"testing"
++	"time"
++
++	vnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport/internet/tagged"
++)
++
++func TestProbeErrorReportsRemainImmutable(t *testing.T) {
++	collector := newErrorCollector()
++	ctx := session.TrackedConnectionError(context.Background(), collector)
++	first := errors.New("first")
++	session.SubmitOutboundErrorToOriginator(ctx, first)
++	saved := collector.UnderlyingError()
++
++	var group sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		group.Go(func() {
++			for j := 0; j < 200; j++ {
++				session.SubmitOutboundErrorToOriginator(ctx, errors.New("late"))
++				_ = collector.UnderlyingError().Error()
++			}
++		})
++	}
++	group.Wait()
++	if !errors.Is(saved, first) || errors.Is(collector.UnderlyingError(), first) {
++		t.Fatal("a callback modified a report already passed to the logger")
++	}
++}
++
++func TestProbeReleasesConnection(t *testing.T) {
++	for _, action := range []string{"success", "close", "parent-cancel"} {
++		t.Run(action, func(t *testing.T) {
++			// Replace the tagged Xray dial only in this serial, in-memory test.
++			client, server := net.Pipe()
++			defer client.Close()
++			defer server.Close()
++			previous := tagged.Dialer
++			defer func() { tagged.Dialer = previous }()
++			dialed := make(chan context.Context, 1)
++			tagged.Dialer = func(ctx context.Context, _ routing.Dispatcher, _ vnet.Destination, _ string) (net.Conn, error) {
++				dialed <- ctx
++				return client, nil
++			}
++			parent, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			o := &Observer{ctx: parent, config: &Config{ProbeUrl: "http://127.0.0.1/probe"}}
++			defer o.Close()
++			result := make(chan ProbeResult, 1)
++			go func() { result <- o.probe("proxy") }()
++			server.SetDeadline(time.Now().Add(2 * time.Second))
++			request, err := http.ReadRequest(bufio.NewReader(server))
++			if err != nil {
++				t.Fatal(err)
++			}
++			request.Body.Close()
++			dialCtx := <-dialed
++			switch action {
++			case "success":
++				_, err = io.WriteString(server, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
++				if err != nil {
++					t.Fatal(err)
++				}
++			case "close":
++				o.Close()
++			case "parent-cancel":
++				cancel()
++			}
++			select {
++			case p := <-result:
++				if p.LastErrorReason != "" {
++					t.Fatalf("success and cancellation must not report an outage: %s", p.LastErrorReason)
++				}
++				if p.Alive != (action == "success") || dialCtx.Err() == nil {
++					t.Fatalf("alive=%v, dial context error=%v", p.Alive, dialCtx.Err())
++				}
++			case <-time.After(time.Second):
++				t.Fatal("the probe remained active")
++			}
++			if _, err := server.Read(make([]byte, 1)); err != io.EOF {
++				t.Fatalf("connection still open after %s: %v", action, err)
++			}
++		})
++	}
++}
++
++type emptyProbeSelector struct {
++	outbound.Manager
++	called chan struct{}
++}
++
++func (s emptyProbeSelector) Select([]string) []string {
++	select {
++	case s.called <- struct{}{}:
++	default:
++	}
++	return nil
++}
++
++func TestProbeIdleSchedulerStopsPromptly(t *testing.T) {
++	for _, concurrent := range []bool{true, false} {
++		selector := emptyProbeSelector{called: make(chan struct{}, 1)}
++		o := &Observer{
++			config: &Config{EnableConcurrency: concurrent, ProbeInterval: int64(time.Hour)},
++			ctx:    context.Background(),
++			ohm:    selector,
++		}
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			o.background()
++		}()
++		select {
++		case <-selector.called:
++		case <-time.After(time.Second):
++			t.Fatal("selector did not run")
++		}
++		o.Close()
++		select {
++		case <-done:
++		case <-time.After(time.Second):
++			t.Fatal("scheduler waited for the probe interval on close")
++		}
++	}
++}
+--- a/app/proxyman/outbound/handler.go
++++ b/app/proxyman/outbound/handler.go
+@@ -59,6 +59,7 @@
+ // Handler implements outbound.Handler.
+ type Handler struct {
+ 	tag             string
++	dialerPins      internet.DialerPins
+ 	senderSettings  *proxyman.SenderConfig
+ 	streamSettings  *internet.MemoryStreamConfig
+ 	proxyConfig     proto.Message
+@@ -77,6 +78,7 @@
+ 	uplinkCounter, downlinkCounter := getStatCounter(v, config.Tag)
+ 	h := &Handler{
+ 		tag:             config.Tag,
++		dialerPins:      internet.DialerPinsFromContext(ctx),
+ 		outboundManager: v.GetFeature(outbound.ManagerType()).(outbound.Manager),
+ 		uplinkCounter:   uplinkCounter,
+ 		downlinkCounter: downlinkCounter,
+@@ -187,7 +189,7 @@
+ 		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
+ 			strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
+ 		}
+-		ips, err := internet.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
++		ips, err := h.dialerPins.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
+ 		if err != nil {
+ 			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
+ 			if h.senderSettings.TargetStrategy.ForceIP() {
+@@ -309,6 +311,9 @@
+ 		}
+ 	}
+ 
++	// Request contexts can be detached or created by a transport. Restore this handler's
++	// instance-local pins before handing the request off to the network dialer.
++	ctx = internet.ContextWithDialerPins(ctx, h.dialerPins)
+ 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
+ 	conn = h.getStatCouterConnection(conn)
+ 	outbounds := session.OutboundsFromContext(ctx)
+@@ -376,6 +381,7 @@
+ 
+ // Close implements common.Closable.
+ func (h *Handler) Close() error {
++	h.streamSettings.CloseDialerClients()
+ 	common.Close(h.mux)
+ 	common.Close(h.proxy)
+ 	return nil
+--- a/app/proxyman/outbound/handler_test.go
++++ b/app/proxyman/outbound/handler_test.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"slices"
+ 	"sync"
+ 	"sync/atomic"
+ 	"testing"
+@@ -87,6 +88,58 @@
+ 	}
+ }
+ 
++type cacheTestHandler struct {
++	outbound.Handler
++	tag string
++}
++
++func (h cacheTestHandler) Tag() string { return h.tag }
++
++func TestTagsCacheSnapshots(t *testing.T) {
++	ctx := context.Background()
++	m, err := New(ctx, &proxyman.OutboundConfig{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	add := func(tag string) {
++		t.Helper()
++		if err := m.AddHandler(ctx, cacheTestHandler{tag: tag}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check := func(selectors, want []string) {
++		t.Helper()
++		got := m.Select(selectors)
++		if !slices.Equal(got, want) {
++			t.Errorf("Select(%q) = %q, want %q", selectors, got, want)
++		}
++	}
++	add("a,b")
++	add("b")
++	add("a")
++	check(nil, nil)
++	check([]string{""}, []string{"a", "a,b", "b"})
++	check([]string{"a,b"}, []string{"a,b"})
++	check([]string{"a", "b"}, []string{"a", "a,b", "b"})
++
++	// Neither a miss nor a hit may expose storage owned by the cache.
++	prefix := []string{"a"}
++	m.Select(prefix)[0] = "changed on miss"
++	check(prefix, []string{"a", "a,b"})
++	m.Select(prefix)[0] = "changed on hit"
++	check(prefix, []string{"a", "a,b"})
++	snapshot := m.Select(prefix)
++	add("aa")
++	check(prefix, []string{"a", "a,b", "aa"})
++	if err := m.RemoveHandler(ctx, "a"); err != nil {
++		t.Fatal(err)
++	}
++	check(prefix, []string{"a,b", "aa"})
++	if !slices.Equal(snapshot, []string{"a", "a,b"}) {
++		t.Errorf("earlier selection changed: %q", snapshot)
++	}
++}
++
+ func TestTagsCache(t *testing.T) {
+ 	test_duration := 10 * time.Second
+ 	threads_num := 50
+@@ -107,11 +160,11 @@
+ 	v.AddFeature(ohm)
+ 	ctx := context.WithValue(context.Background(), xrayKey, v)
+ 
+-	stop_add_rm := false
++	var stop_add_rm atomic.Bool
+ 	wg_add_rm := sync.WaitGroup{}
+ 	addHandlers := func() {
+ 		defer wg_add_rm.Done()
+-		for !stop_add_rm {
++		for !stop_add_rm.Load() {
+ 			time.Sleep(delay)
+ 			idx := counter.Add(1)
+ 			tag := fmt.Sprintf("%s%d", tags_prefix, idx)
+@@ -134,7 +187,7 @@
+ 
+ 	rmHandlers := func() {
+ 		defer wg_add_rm.Done()
+-		for !stop_add_rm {
++		for !stop_add_rm.Load() {
+ 			time.Sleep(delay)
+ 			tags.Range(func(key interface{}, value interface{}) bool {
+ 				if _, ok := tags.LoadAndDelete(key); ok {
+@@ -149,10 +202,10 @@
+ 
+ 	selectors := []string{tags_prefix}
+ 	wg_get := sync.WaitGroup{}
+-	stop_get := false
++	var stop_get atomic.Bool
+ 	getTags := func() {
+ 		defer wg_get.Done()
+-		for !stop_get {
++		for !stop_get.Load() {
+ 			time.Sleep(delay)
+ 			_ = ohm.Select(selectors)
+ 			// t.Logf("get tags: %v", tag)
+@@ -168,8 +221,8 @@
+ 	}
+ 
+ 	time.Sleep(test_duration)
+-	stop_add_rm = true
++	stop_add_rm.Store(true)
+ 	wg_add_rm.Wait()
+-	stop_get = true
++	stop_get.Store(true)
+ 	wg_get.Wait()
+ }
+--- a/app/proxyman/outbound/outbound.go
++++ b/app/proxyman/outbound/outbound.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -133,15 +134,21 @@
+ 		return common.ErrNoClue
+ 	}
+ 	m.access.Lock()
+-	defer m.access.Unlock()
+-
+ 	m.tagsCache = &sync.Map{}
+ 
++	// Once unregistered, this outbound will never be visited by Manager.Close.
++	// Only regular handlers own transport clients. Commander, metrics and
++	// reverse handlers manage their listeners independently.
++	removed, _ := m.taggedHandler[tag].(*Handler)
+ 	delete(m.taggedHandler, tag)
+ 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
+ 		m.defaultHandler = nil
+ 	}
++	m.access.Unlock()
+ 
++	if removed != nil {
++		removed.streamSettings.CloseDialerClients()
++	}
+ 	return nil
+ }
+ 
+@@ -163,12 +170,19 @@
+ // Select implements outbound.HandlerSelector.
+ func (m *Manager) Select(selectors []string) []string {
+ 	key := strings.Join(selectors, ",")
+-	if cache, ok := m.tagsCache.Load(key); ok {
+-		return cache.([]string)
+-	}
++	// A literal comma would make a prefix indistinguishable from multiple
++	// prefixes. No selectors also differs from a single empty (match-all) one.
++	cacheable := strings.Count(key, ",") == len(selectors)-1
+ 
++	// Add/Remove replace the map itself. Keep lookup and publication in the
++	// same read section as the handlers, including on a cache hit.
+ 	m.access.RLock()
+ 	defer m.access.RUnlock()
++	if cacheable {
++		if cache, ok := m.tagsCache.Load(key); ok {
++			return slices.Clone(cache.([]string))
++		}
++	}
+ 
+ 	tags := make([]string, 0, len(selectors))
+ 
+@@ -182,7 +196,10 @@
+ 	}
+ 
+ 	sort.Strings(tags)
+-	m.tagsCache.Store(key, tags)
++	if cacheable {
++		// Callers may sort or otherwise modify their own selection.
++		m.tagsCache.Store(key, slices.Clone(tags))
++	}
+ 
+ 	return tags
+ }
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -52,7 +52,7 @@
+ 
+ func init() {
+ 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
+-		h := new(Handler)
++		h := &Handler{dialerPins: internet.DialerPinsFromContext(ctx)}
+ 		if err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
+ 			return h.Init(config.(*Config), pm)
+ 		}); err != nil {
+@@ -89,6 +89,7 @@
+ 
+ // Handler handles Freedom connections.
+ type Handler struct {
++	dialerPins    internet.DialerPins
+ 	policyManager policy.Manager
+ 	config        *Config
+ 	finalRules    []*FinalRule
+@@ -292,7 +293,7 @@
+ 			if destination.Network == net.Network_UDP && origTargetAddr != nil && outGateway == nil {
+ 				strategy = strategy.GetDynamicStrategy(origTargetAddr.Family())
+ 			}
+-			ips, err := internet.LookupForIP(dialDest.Address.Domain(), strategy, outGateway)
++			ips, err := h.dialerPins.LookupForIP(dialDest.Address.Domain(), strategy, outGateway)
+ 			if err != nil {
+ 				errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
+ 				if h.config.DomainStrategy.ForceIP() || h.shouldResolveDomainBeforeFinalRules(dialDest, defaultRule) {
+@@ -605,7 +606,7 @@
+ 				} else {
+ 					ShouldUseSystemResolver := true
+ 					if w.Handler.config.DomainStrategy.HasStrategy() {
+-						ips, err := internet.LookupForIP(b.UDP.Address.Domain(), w.Handler.config.DomainStrategy, w.LocalAddr)
++						ips, err := w.Handler.dialerPins.LookupForIP(b.UDP.Address.Domain(), w.Handler.config.DomainStrategy, w.LocalAddr)
+ 						if err != nil {
+ 							// drop packet if resolve failed when forceIP
+ 							if w.Handler.config.DomainStrategy.ForceIP() {
+--- a/proxy/wireguard/client.go
++++ b/proxy/wireguard/client.go
+@@ -5,7 +5,6 @@
+ 	"fmt"
+ 	gonet "net"
+ 	"net/netip"
+-	reflect "reflect"
+ 	"strings"
+ 	"sync"
+ 
+@@ -34,15 +33,17 @@
+ 	conf          *DeviceConfig
+ 	policyManager policy.Manager
+ 	dns           dns.Client
++	dialerPins    internet.DialerPins
+ 
+ 	streamSettings  *internet.MemoryStreamConfig
+ 	uplinkCounter   stats.Counter
+ 	downlinkCounter stats.Counter
+ 
+-	tun  tun.Device
+-	tnet *Net
+-	dev  *device.Device
+-	mu   sync.Mutex
++	tun    tun.Device // owned by the handler only until handed to NewDevice
++	tnet   *Net
++	dev    *device.Device
++	closed bool
++	mu     sync.Mutex
+ }
+ 
+ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
+@@ -83,6 +84,26 @@
+ 		}
+ 	}
+ 
++	tun, tnet, err := createClientTun(conf)
++	if err != nil {
++		return nil, err
++	}
++	return &Handler{
++		conf:          conf,
++		policyManager: p,
++		dns:           d,
++		dialerPins:    internet.DialerPinsFromContext(ctx),
++
++		streamSettings:  streamSettings,
++		uplinkCounter:   uplinkCounter,
++		downlinkCounter: downlinkCounter,
++
++		tun:  tun,
++		tnet: tnet,
++	}, nil
++}
++
++func createClientTun(conf *DeviceConfig) (tun.Device, *Net, error) {
+ 	localAddresses := make([]netip.Addr, 0, len(conf.Endpoint))
+ 	for _, localaddress := range conf.Endpoint {
+ 		addr, err := netip.ParseAddr(localaddress)
+@@ -95,38 +116,21 @@
+ 			localAddresses = append(localAddresses, prefix.Addr())
+ 			continue
+ 		}
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 
+ 	kernelTunSupported, err := KernelTunSupported()
+ 	if err != nil {
+ 		errors.LogWarningInner(context.Background(), err, "Failed to check kernel TUN support")
+ 	}
+-	var tun tun.Device
+-	var tnet *Net
++	dnsServers := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("2606:4700:4700::1001")}
+ 	if !conf.NoKernelTun && kernelTunSupported {
+ 		errors.LogWarning(context.Background(), "Using kernel TUN")
+-		tun, tnet, err = createKernelTun(localAddresses, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("2606:4700:4700::1001")}, int(conf.Mtu))
+-	} else {
+-		errors.LogWarning(context.Background(), "Using gVisor TUN")
+-		tun, tnet, _, err = CreateNetTUN(localAddresses, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("2606:4700:4700::1001")}, int(conf.Mtu), true)
++		return createKernelTun(localAddresses, dnsServers, int(conf.Mtu))
+ 	}
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	return &Handler{
+-		conf:          conf,
+-		policyManager: p,
+-		dns:           d,
+-
+-		streamSettings:  streamSettings,
+-		uplinkCounter:   uplinkCounter,
+-		downlinkCounter: downlinkCounter,
+-
+-		tun:  tun,
+-		tnet: tnet,
+-	}, nil
++	errors.LogWarning(context.Background(), "Using gVisor TUN")
++	tun, tnet, _, err := CreateNetTUN(localAddresses, dnsServers, int(conf.Mtu), true)
++	return tun, tnet, err
+ }
+ 
+ // Process implements proxy.Outbound.Process.
+@@ -173,6 +177,7 @@
+ 			newCancel()
+ 		}
+ 	}, sessionPolicy.Timeouts.ConnectionIdle)
++	defer timer.SetTimeout(0)
+ 
+ 	if newCtx != nil {
+ 		ctx = newCtx
+@@ -238,10 +243,10 @@
+ func (h *Handler) Close() (err error) {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
++	h.closed = true
+ 	if h.dev != nil {
+ 		h.dev.Close()
+ 		h.dev = nil
+-		h.tun = nil
+ 	} else if h.tun != nil {
+ 		h.tun.Close()
+ 		h.tun = nil
+@@ -252,19 +257,16 @@
+ func (h *Handler) init(ctx context.Context) error {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+-	if h.tun == nil {
++	if h.closed {
+ 		return errors.New("closed")
+-	}
+-	if h.dev != nil {
+-		return h.dev.Up()
+ 	}
+-	resolveFunc := h.resolveLocal
+ 	listenFunc := func() (net.PacketConn, error) {
+ 		dest, err := net.ParseDestination("udp:" + h.conf.Peers[0].Endpoint)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		conn, err := internet.DialSystem(ctx, dest, h.streamSettings.SocketSettings)
++		// WireGuard opens the UDP socket directly, outside the outbound dialer.
++		conn, err := internet.DialSystem(internet.ContextWithDialerPins(ctx, h.dialerPins), dest, h.streamSettings.SocketSettings)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -275,7 +277,8 @@
+ 		case *cnc.Connection:
+ 			pktConn = &internet.FakePacketConn{Conn: c}
+ 		default:
+-			panic(reflect.TypeOf(c))
++			conn.Close()
++			return nil, errors.New("wireguard requires a packet connection")
+ 		}
+ 		if h.streamSettings.UdpmaskManager != nil {
+ 			newConn, err := h.streamSettings.UdpmaskManager.WrapPacketConnClient(pktConn)
+@@ -294,7 +297,29 @@
+ 		}
+ 		return pktConn, nil
+ 	}
+-	bind := &bind{}
++	if h.dev != nil {
++		// Up can fail on a transient network error. Reuse the configured device
++		// and give a new bind attempt the current request's live context.
++		b := h.dev.Bind().(*bind)
++		b.mu.Lock()
++		if b.PacketConn == nil {
++			b.listenFunc = listenFunc
++		}
++		b.mu.Unlock()
++		return h.dev.Up()
++	}
++	if h.tun == nil {
++		var err error
++		h.tun, h.tnet, err = createClientTun(h.conf)
++		if err != nil {
++			return err
++		}
++	}
++	bind := &bind{
++		resolveFunc: h.resolveLocal,
++		listenFunc:  listenFunc,
++		reserved:    h.conf.Reserved,
++	}
+ 	logger := &device.Logger{
+ 		Verbosef: func(format string, args ...any) {
+ 			log.Record(&log.GeneralMessage{
+@@ -309,11 +334,13 @@
+ 			})
+ 		},
+ 	}
++	// NewDevice starts the TUN event reader immediately. Keep bind.Open from
++	// publishing a receive callback before the device's Down method is set.
++	bind.mu.Lock()
+ 	dev := device.NewDevice(h.tun, bind, logger)
+-	bind.resolveFunc = resolveFunc
+-	bind.listenFunc = listenFunc
++	h.tun = nil
+ 	bind.downFunc = dev.Down
+-	bind.reserved = h.conf.Reserved
++	bind.mu.Unlock()
+ 	var cfg strings.Builder
+ 	cfg.WriteString("private_key=" + h.conf.SecretKey + "\n")
+ 	for _, peer := range h.conf.Peers {
+@@ -329,21 +356,28 @@
+ 			cfg.WriteString("persistent_keepalive_interval=" + peer.KeepAlive + "\n")
+ 		}
+ 	}
+-	err := dev.IpcSet(cfg.String())
+-	if err != nil {
++	if err := dev.IpcSet(cfg.String()); err != nil {
++		// The device owns this TUN and its workers even when configuration
++		// fails. A subsequent request must build a fresh pair.
++		dev.Close()
++		h.tnet = nil
+ 		return err
+ 	}
+-	err = dev.Up()
+-	if err != nil {
+-		return err
+-	}
+ 	h.dev = dev
+-	return nil
++	return dev.Up()
+ }
+ 
+ func (h *Handler) resolveLocal(host string) (net.IP, error) {
+ 	return resolveDomain(host, h.conf.DomainStrategy, func(host string) ([]net.IP, error) {
+-		ips, _, err := h.dns.LookupIP(host, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
++		// bind.Send writes to the separately resolved peer endpoint, not the
++		// socket's default destination. Use this instance's pins here as well.
++		option := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
++		if h.dialerPins != nil {
++			if ips := h.dialerPins(host, option); len(ips) != 0 {
++				return ips, nil
++			}
++		}
++		ips, _, err := h.dns.LookupIP(host, option)
+ 		return ips, err
+ 	})
+ }
+--- a/proxy/wireguard/netstack.go
++++ b/proxy/wireguard/netstack.go
+@@ -16,6 +16,7 @@
+ 	"net/netip"
+ 	"os"
+ 	"strings"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -42,6 +43,8 @@
+ 	events         chan tun.Event
+ 	notifyHandle   *channel.NotificationHandle
+ 	incomingPacket chan *buffer.View
++	done           chan struct{}
++	closeOnce      sync.Once
+ 	mtu            int
+ 	dnsServers     []netip.Addr
+ 	hasV4, hasV6   bool
+@@ -58,17 +61,20 @@
+ 		stack:          stack.New(opts),
+ 		events:         make(chan tun.Event, 10),
+ 		incomingPacket: make(chan *buffer.View),
++		done:           make(chan struct{}),
+ 		dnsServers:     dnsServers,
+ 		mtu:            mtu,
+ 	}
+ 	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
+ 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
+ 	if tcpipErr != nil {
++		dev.Close()
+ 		return nil, nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
+ 	}
+ 	dev.notifyHandle = dev.ep.AddNotify(dev)
+ 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
+ 	if tcpipErr != nil {
++		dev.Close()
+ 		return nil, nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
+ 	}
+ 	for _, ip := range localAddresses {
+@@ -84,6 +90,7 @@
+ 		}
+ 		tcpipErr := dev.stack.AddProtocolAddress(1, protoAddr, stack.AddressProperties{})
+ 		if tcpipErr != nil {
++			dev.Close()
+ 			return nil, nil, nil, fmt.Errorf("AddProtocolAddress(%v): %v", ip, tcpipErr)
+ 		}
+ 		if ip.Is4() {
+@@ -124,11 +131,13 @@
+ }
+ 
+ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+-	view, ok := <-tun.incomingPacket
+-	if !ok {
++	var view *buffer.View
++	select {
++	case <-tun.done:
+ 		return 0, os.ErrClosed
++	case view = <-tun.incomingPacket:
+ 	}
+-
++	defer view.Release()
+ 	n, err := view.Read(buf[0][offset:])
+ 	if err != nil {
+ 		return 0, err
+@@ -166,23 +175,24 @@
+ 	view := pkt.ToView()
+ 	pkt.DecRef()
+ 
+-	tun.incomingPacket <- view
++	select {
++	case tun.incomingPacket <- view:
++	case <-tun.done:
++		view.Release()
++	}
+ }
+ 
+ func (tun *netTun) Close() error {
+-	tun.stack.RemoveNIC(1)
+-	tun.stack.Close()
+-	tun.ep.RemoveNotify(tun.notifyHandle)
+-	tun.ep.Close()
+-
+-	if tun.events != nil {
++	tun.closeOnce.Do(func() {
++		// A notification may already be waiting for a reader, including while
++		// RemoveNIC needs a lock held by that writer. Wake both directions first.
++		close(tun.done)
++		tun.ep.RemoveNotify(tun.notifyHandle)
++		tun.stack.RemoveNIC(1)
++		tun.stack.Close()
++		tun.ep.Close()
+ 		close(tun.events)
+-	}
+-
+-	if tun.incomingPacket != nil {
+-		close(tun.incomingPacket)
+-	}
+-
++	})
+ 	return nil
+ }
+ 
+--- a/proxy/wireguard/server.go
++++ b/proxy/wireguard/server.go
+@@ -9,7 +9,6 @@
+ 	"strings"
+ 	"sync"
+ 
+-	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -43,10 +42,12 @@
+ 	uplinkCounter   stats.Counter
+ 	downlinkCounter stats.Counter
+ 
+-	tun   tun.Device
+-	stack *stack.Stack
+-	dev   *device.Device
+-	mu    sync.Mutex
++	localAddresses []netip.Addr
++	tun            tun.Device
++	stack          *stack.Stack
++	dev            *device.Device
++	closed         bool
++	mu             sync.Mutex
+ 
+ 	pub   [32]byte
+ 	users *sync.Map
+@@ -95,12 +96,10 @@
+ 		return nil, err
+ 	}
+ 
+-	tun, _, stack, err := CreateNetTUN(localAddresses, nil, int(conf.Mtu), false)
++	pri, err := ParseKey(conf.SecretKey)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-
+-	pri := common.Must2(ParseKey(conf.SecretKey))
+ 	var pub [32]byte
+ 	curve25519.ScalarBaseMult(&pub, pri)
+ 
+@@ -112,6 +111,10 @@
+ 		}
+ 		users.Store(user.Account.(*MemoryAccount).Pub, user)
+ 	}
++	tun, _, stack, err := CreateNetTUN(localAddresses, nil, int(conf.Mtu), false)
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	return &Server{
+ 		conf:          conf,
+@@ -126,8 +129,9 @@
+ 		uplinkCounter:   uplinkCounter,
+ 		downlinkCounter: downlinkCounter,
+ 
+-		tun:   tun,
+-		stack: stack,
++		localAddresses: localAddresses,
++		tun:            tun,
++		stack:          stack,
+ 
+ 		pub:   pub,
+ 		users: users,
+@@ -236,10 +240,10 @@
+ func (s *Server) Close() error {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
++	s.closed = true
+ 	if s.dev != nil {
+ 		s.dev.Close()
+ 		s.dev = nil
+-		s.tun = nil
+ 	} else if s.tun != nil {
+ 		s.tun.Close()
+ 		s.tun = nil
+@@ -251,12 +255,22 @@
+ func (s *Server) Start() error {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
++	if s.closed {
++		return errors.New("closed")
++	}
+ 	if s.dev != nil {
+-		return nil
++		return s.dev.Up()
+ 	}
+ 	if s.src.Address.Family().IsDomain() {
+ 		return errors.New("address is domain")
+ 	}
++	if s.tun == nil {
++		var err error
++		s.tun, _, s.stack, err = CreateNetTUN(s.localAddresses, nil, int(s.conf.Mtu), false)
++		if err != nil {
++			return err
++		}
++	}
+ 	listenFunc := func() (net.PacketConn, error) {
+ 		pktConn, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: s.src.Address.IP(), Port: int(s.src.Port)}, s.streamSettings.SocketSettings)
+ 		if err != nil {
+@@ -297,6 +311,7 @@
+ 		},
+ 	}
+ 	dev := device.NewDevice(s.tun, bind, logger)
++	s.tun = nil
+ 	var cfg strings.Builder
+ 	cfg.WriteString("private_key=" + s.conf.SecretKey + "\n")
+ 	s.users.Range(func(key, value any) bool {
+@@ -313,17 +328,14 @@
+ 		}
+ 		return true
+ 	})
+-	err := dev.IpcSet(cfg.String())
+-	if err != nil {
++	if err := dev.IpcSet(cfg.String()); err != nil {
++		dev.Close()
++		s.stack = nil
+ 		return err
+ 	}
+-	err = dev.Up()
+-	if err != nil {
+-		return err
+-	}
+ 	s.dev = dev
+ 	createForwarder(s.stack, s.HandleConnection)
+-	return nil
++	return dev.Up()
+ }
+ 
+ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
+--- a/proxy/wireguard/tun_linux.go
++++ b/proxy/wireguard/tun_linux.go
+@@ -92,9 +92,10 @@
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	cleanup := wgt.Close
+ 	defer func() {
+ 		if err != nil {
+-			_ = wgt.Close()
++			_ = cleanup()
+ 		}
+ 	}()
+ 
+@@ -134,11 +135,7 @@
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	defer func() {
+-		if err != nil {
+-			t.Close()
+-		}
+-	}()
++	cleanup = t.Close
+ 
+ 	l, err := netlink.LinkByName(n)
+ 	if err != nil {
+@@ -250,7 +247,6 @@
+ 		errs = append(errs, fmt.Errorf("failed to close device: %w", err))
+ 	}
+ 	tun.handle.Close()
+-	errs = append(errs, tun.Device.Close())
+ 	return goerrors.Join(errs...)
+ }
+ 
 --- a/transport/internet/dialer.go
 +++ b/transport/internet/dialer.go
 @@ -4,6 +4,7 @@
@@ -18,7 +2398,7 @@
  
  	"github.com/xtls/xray-core/common"
  	"github.com/xtls/xray-core/common/dice"
-@@ -79,12 +80,31 @@
+@@ -79,23 +80,73 @@
  	return effectiveSystemDialer.DestIpAddress()
  }
  
@@ -43,15 +2423,98 @@
 +	return systemDialerState{}
 +}
 +
- func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
-+	return lookupForIP(currentSystemDialerState().dnsClient, domain, strategy, localAddr)
++// DialerPins is an optional, instance-local overlay for the system resolver.
++// A missing match keeps the normal resolver, address family and fallback rules.
++type DialerPins func(string, dns.IPOption) []net.IP
++
++type dialerPinsKey struct{}
++
++func ContextWithDialerPins(ctx context.Context, pins DialerPins) context.Context {
++	if pins == nil {
++		return ctx
++	}
++	return context.WithValue(ctx, dialerPinsKey{}, pins)
 +}
 +
-+func lookupForIP(dnsClient dns.Client, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
++func DialerPinsFromContext(ctx context.Context) DialerPins {
++	pins, _ := ctx.Value(dialerPinsKey{}).(DialerPins)
++	return pins
++}
++
+ func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
++	return DialerPins(nil).LookupForIP(domain, strategy, localAddr)
++}
++
++func (pins DialerPins) LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
++	return pins.lookupForIP(currentSystemDialerState().dnsClient, domain, strategy, localAddr)
++}
++
++func (pins DialerPins) lookupForIP(dnsClient dns.Client, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
  	if dnsClient == nil {
  		return nil, errors.New("DNS client not initialized").AtError()
  	}
-@@ -242,6 +262,7 @@
+ 
+-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
++	lookup := func(option dns.IPOption) ([]net.IP, error) {
++		if pins != nil {
++			if ips := pins(domain, option); len(ips) != 0 {
++				return ips, nil
++			}
++		}
++		ips, _, err := dnsClient.LookupIP(domain, option)
++		return ips, err
++	}
++	ips, err := lookup(dns.IPOption{
+ 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
+ 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
+ 	})
+ 	{ // Resolve fallback
+ 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
+-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
++			ips, err = lookup(dns.IPOption{
+ 				IPv4Enable: strategy.FallbackIP4(),
+ 				IPv6Enable: strategy.FallbackIP6(),
+ 			})
+@@ -108,6 +159,13 @@
+ 	return ips, err
+ }
+ 
++type redirectCancel context.CancelFunc
++
++func (cancel redirectCancel) Close() error {
++	cancel()
++	return nil
++}
++
+ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.Handler) net.Conn {
+ 	errors.LogInfo(ctx, "redirecting request "+dst.String()+" to "+obt)
+ 	outbounds := session.OutboundsFromContext(ctx)
+@@ -120,7 +178,14 @@
+ 	ur, uw := pipe.New(pipe.OptionsFromContext(ctx)...)
+ 	dr, dw := pipe.New(pipe.OptionsFromContext(ctx)...)
+ 
+-	go h.Dispatch(context.WithoutCancel(ctx), &transport.Link{Reader: ur, Writer: dw})
++	// A caller can cancel the dial context while still using the returned
++	// connection. Only closing that connection should cancel its next hop,
++	// including a handshake which hasn't started reading the pipes yet.
++	hop, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	go func() {
++		defer cancel()
++		h.Dispatch(hop, &transport.Link{Reader: ur, Writer: dw})
++	}()
+ 	var readerOpt cnc.ConnectionOption
+ 	if dst.Network == net.Network_TCP {
+ 		readerOpt = cnc.ConnectionOutputMulti(dr)
+@@ -130,7 +195,7 @@
+ 	nc := cnc.NewConnection(
+ 		cnc.ConnectionInputMulti(uw),
+ 		readerOpt,
+-		cnc.ConnectionOnClose(common.ChainedClosable{uw, dw}),
++		cnc.ConnectionOnClose(common.ChainedClosable{redirectCancel(cancel), uw, dw}),
+ 	)
+ 	return nc
+ }
+@@ -242,6 +307,7 @@
  	if sockopt == nil {
  		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
  	}
@@ -59,16 +2522,16 @@
  
  	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
  		errors.LogInfo(ctx, "replace destination with "+newDest.String())
-@@ -253,7 +274,7 @@
+@@ -253,7 +319,7 @@
  		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
  			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
  		}
 -		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
-+		ips, err := lookupForIP(state.dnsClient, dest.Address.Domain(), finalStrategy, src)
++		ips, err := DialerPinsFromContext(ctx).lookupForIP(state.dnsClient, dest.Address.Domain(), finalStrategy, src)
  		if err != nil {
  			errors.LogErrorInner(ctx, err, "failed to resolve ip")
  			if sockopt.DomainStrategy.ForceIP() {
-@@ -268,10 +289,10 @@
+@@ -268,10 +334,10 @@
  	}
  
  	if len(sockopt.DialerProxy) > 0 {
@@ -81,15 +2544,14 @@
  		if h == nil {
  			return nil, errors.New("there is no outbound handler for dialerProxy").AtError()
  		}
-@@ -282,6 +303,16 @@
+@@ -282,6 +348,16 @@
  }
  
  func InitSystemDialer(dc dns.Client, om outbound.Manager) {
 -	dnsClient = dc
 -	obm = om
--}
 +	defaultSystemDialerState.Store(&systemDialerState{dnsClient: dc, obm: om})
-+}
+ }
 +
 +// OverrideSystemDialer installs an embedding application's process-wide DNS and outbound
 +// manager without letting core.New temporarily replace them during another core's creation.
@@ -100,4 +2562,1120 @@
 +		return
 +	}
 +	overriddenSystemDialerState.Store(&systemDialerState{dnsClient: dc, obm: om})
++}
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -2,8 +2,8 @@
+ 
+ import (
+ 	"context"
++	"io"
+ 	"reflect"
+-	"sync"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -38,16 +38,6 @@
+ 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
+ }
+ 
+-type dialerConf struct {
+-	net.Destination
+-	*internet.MemoryStreamConfig
+-}
+-
+-var (
+-	globalDialerMap    map[dialerConf]*grpc.ClientConn
+-	globalDialerAccess sync.Mutex
+-)
+-
+ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
+ 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
+ 
+@@ -75,21 +65,24 @@
+ }
+ 
+ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
+-	globalDialerAccess.Lock()
+-	defer globalDialerAccess.Unlock()
+-
+-	if globalDialerMap == nil {
+-		globalDialerMap = make(map[dialerConf]*grpc.ClientConn)
++	client, err := streamSettings.DialerClient(dest, func(previous io.Closer) (io.Closer, error) {
++		if conn, ok := previous.(*grpc.ClientConn); ok && conn.GetState() != connectivity.Shutdown {
++			return conn, nil
++		}
++		return newGrpcClient(ctx, dest, streamSettings)
++	})
++	if err != nil {
++		return nil, err
+ 	}
++	return client.(*grpc.ClientConn), nil
++}
++
++func newGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
+ 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+ 	sockopt := streamSettings.SocketSettings
+ 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
+ 
+-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
+-		return client, nil
+-	}
+-
+ 	dialOptions := []grpc.DialOption{
+ 		grpc.WithConnectParams(grpc.ConnectParams{
+ 			Backoff: backoff.Config{
+@@ -123,6 +116,7 @@
+ 			gctx = c.ContextWithID(gctx, c.IDFromContext(ctx))
+ 			gctx = session.ContextWithOutbounds(gctx, session.OutboundsFromContext(ctx))
+ 			gctx = session.ContextWithTimeoutOnly(gctx, true)
++			gctx = internet.ContextWithDialerPins(gctx, internet.DialerPinsFromContext(ctx))
+ 
+ 			c, err := internet.DialSystem(gctx, net.TCPDestination(address, port), sockopt)
+ 			if err == nil {
+@@ -202,7 +196,6 @@
+ 		setUserAgent(conn, userAgent)
+ 		conn.Connect()
+ 	}
+-	globalDialerMap[dialerConf{dest, streamSettings}] = conn
+ 	return conn, err
+ }
+ 
+--- a/transport/internet/httpupgrade/dialer.go
++++ b/transport/internet/httpupgrade/dialer.go
+@@ -3,9 +3,12 @@
+ import (
+ 	"bufio"
+ 	"context"
++	stdnet "net"
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -20,30 +23,59 @@
+ 	net.Conn
+ 	Req   *http.Request
+ 	First bool
++
++	readMu     sync.Mutex
++	reader     *bufio.Reader
++	upgradeErr error
++	closed     atomic.Bool
+ }
+ 
++func (c *ConnRF) Close() error {
++	// A blocked Read holds readMu. Close must be able to interrupt it.
++	if c.closed.Swap(true) {
++		return stdnet.ErrClosed
++	}
++	return c.Conn.Close()
++}
++
+ func (c *ConnRF) Read(b []byte) (int, error) {
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
++
++	if c.closed.Load() {
++		return 0, stdnet.ErrClosed
++	}
++	if c.upgradeErr != nil {
++		return 0, c.upgradeErr
++	}
+ 	if c.First {
+ 		c.First = false
+-		// create reader capped to size of `b`, so it can be fully drained into
+-		// `b` later with a single Read call
+-		reader := bufio.NewReaderSize(c.Conn, len(b))
++		// Keep the reader: parsing the upgrade response can also prefetch
++		// protocol bytes, including during the zero-length handshake probe.
++		reader := bufio.NewReader(c.Conn)
+ 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
+ 		if err != nil {
++			c.upgradeErr = err
+ 			return 0, err
+ 		}
+ 		if resp.Status != "101 Switching Protocols" ||
+ 			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
+ 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
+-			return 0, errors.New("unrecognized reply")
++			c.upgradeErr = errors.New("unrecognized reply")
++			return 0, c.upgradeErr
+ 		}
+-		// drain remaining bufreader
+-		return reader.Read(b[:reader.Buffered()])
++		c.reader = reader
+ 	}
++	if c.reader != nil {
++		return c.reader.Read(b)
++	}
+ 	return c.Conn.Read(b)
+ }
+ 
+-func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
++func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (result net.Conn, err error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
+ 
+ 	pconn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+@@ -61,6 +93,28 @@
+ 		pconn = newConn
+ 	}
+ 
++	// Request.Write and ReadResponse don't observe the dialing context. Own
++	// the socket until the handshake completes, then detach cancellation
++	// before returning a usable connection (including early-data mode).
++	interrupted := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() {
++		pconn.Close()
++		close(interrupted)
++	})
++	defer func() {
++		if !stop() {
++			<-interrupted
++			result, err = nil, ctx.Err()
++			return
++		}
++		if ctxErr := ctx.Err(); ctxErr != nil {
++			result, err = nil, ctxErr
++		}
++		if err != nil {
++			pconn.Close()
++		}
++	}()
++
+ 	var conn net.Conn
+ 	var requestURL url.URL
+ 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+--- a/transport/internet/httpupgrade/httpupgrade_test.go
++++ b/transport/internet/httpupgrade/httpupgrade_test.go
+@@ -1,8 +1,13 @@
+ package httpupgrade_test
+ 
+ import (
++	"bufio"
++	"bytes"
+ 	"context"
+-	"runtime"
++	"io"
++	stdnet "net"
++	"net/http"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -15,6 +20,75 @@
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ 	"github.com/xtls/xray-core/transport/internet/tls"
+ )
++
++type bufferedReply struct {
++	net.Conn
++	data *bytes.Reader
++}
++
++func (c *bufferedReply) Read(p []byte) (int, error) { return c.data.Read(p) }
++
++type closedPeerDialer struct {
++	net.Conn
++	closed atomic.Bool
++}
++
++func (d *closedPeerDialer) Dial(string, string) (net.Conn, error) { return d, nil }
++
++func (d *closedPeerDialer) Close() error {
++	d.closed.Store(true)
++	return d.Conn.Close()
++}
++
++func TestDialClosesOnSetupFailure(t *testing.T) {
++	// This package's global dialer is only replaced during these serial cases.
++	for _, name := range []string{"request", "tls"} {
++		t.Run(name, func(t *testing.T) {
++			client, peer := stdnet.Pipe()
++			defer client.Close()
++			peer.Close()
++			d := &closedPeerDialer{Conn: client}
++			internet.UseAlternativeSystemDialer(internet.WithAdapter(d))
++			defer internet.UseAlternativeSystemDialer(nil)
++			cfg := &internet.MemoryStreamConfig{ProtocolName: "httpupgrade", ProtocolSettings: &Config{}}
++			if name == "tls" {
++				cfg.SecuritySettings = &tls.Config{ServerName: "loopback.invalid", Fingerprint: "chrome"}
++			}
++			conn, err := Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 443), cfg)
++			if err == nil || conn != nil || !d.closed.Load() {
++				t.Fatalf("setup failure must release the dialed socket: err=%v closed=%v", err, d.closed.Load())
++			}
++		})
++	}
++}
++
++func TestUpgradeBufferedReads(t *testing.T) {
++	const header = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
++	const payload = "early protocol bytes"
++	for _, size := range []int{0, 1, 3, 64} {
++		src := &bufferedReply{data: bytes.NewReader([]byte(header + payload))}
++		c := &ConnRF{Conn: src, First: true}
++		first := make([]byte, size)
++		n, err := c.Read(first)
++		if err != nil || n > size {
++			t.Fatalf("first read size %d: n=%d err=%v", size, n, err)
++		}
++		rest, err := io.ReadAll(c)
++		if err != nil || string(first[:n])+string(rest) != payload {
++			t.Fatalf("lost or duplicated payload after first read size %d: %v", size, err)
++		}
++	}
++	// Another reader must not read the raw stream after a failed upgrade.
++	src := &bufferedReply{data: bytes.NewReader([]byte("HTTP/1.1 403 Forbidden\r\n\r\n"))}
++	c := &ConnRF{Conn: src, First: true}
++	if _, err := c.Read(nil); err == nil {
++		t.Fatal("unexpected upgrade")
++	}
++	src.data = bytes.NewReader([]byte(payload))
++	if n, err := c.Read(make([]byte, 1)); n != 0 || err == nil {
++		t.Fatal("read data after failed upgrade")
++	}
++}
+ 
+ func Test_listenHTTPUpgradeAndDial(t *testing.T) {
+ 	listenPort := tcp.PickPort()
+@@ -179,9 +253,6 @@
+ 
+ func Test_listenHTTPUpgradeAndDial_TLS(t *testing.T) {
+ 	listenPort := tcp.PickPort()
+-	if runtime.GOARCH == "arm64" {
+-		return
+-	}
+ 
+ 	start := time.Now()
+ 
+@@ -213,5 +284,142 @@
+ 	end := time.Now()
+ 	if !end.Before(start.Add(time.Second * 5)) {
+ 		t.Error("end: ", end, " start: ", start)
++	}
++}
++
++const upgradeResponse = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
++
++func TestCloseAfterHandshakeWithBufferedPayload(t *testing.T) {
++	c, s := stdnet.Pipe()
++	defer s.Close()
++	conn := &ConnRF{Conn: c, First: true}
++	go io.WriteString(s, upgradeResponse+"payload")
++	if _, err := conn.Read(nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := conn.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if n, err := conn.Read(make([]byte, 1)); n > 0 || err == nil {
++		t.Fatal("delivered data after local Close")
++	}
++}
++func TestReadClientDataInUpgradeRequest(t *testing.T) {
++	port := tcp.PickPort()
++	payload := bytes.Repeat([]byte("first"), 4096)
++	done := make(chan error, 1)
++	cfg := &internet.MemoryStreamConfig{ProtocolName: "httpupgrade", ProtocolSettings: &Config{Path: "/ed", Ed: 64}}
++	listen, err := ListenHTTPUpgrade(context.Background(), net.LocalHostIP, port, cfg, func(c stat.Connection) {
++		defer c.Close()
++		c.SetReadDeadline(time.Now().Add(2 * time.Second))
++		b := make([]byte, len(payload))
++		_, err := io.ReadFull(c, b)
++		if err == nil && !bytes.Equal(b, payload) {
++			err = io.ErrUnexpectedEOF
++		}
++		done <- err
++	})
++	if err != nil {
++		t.Fatal(err)
+ 	}
++	defer listen.Close()
++	c, err := stdnet.Dial("tcp4", net.TCPDestination(net.LocalHostIP, port).NetAddr())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	c.SetDeadline(time.Now().Add(2 * time.Second))
++	if _, err = c.Write(append([]byte("GET /ed HTTP/1.1\r\nHost: local.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"), payload...)); err != nil {
++		t.Fatal(err)
++	}
++	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
++	if err != nil || resp.StatusCode != 101 {
++		t.Fatalf("upgrade failed %v", err)
++	}
++	resp.Body.Close()
++	select {
++	case e := <-done:
++		if e != nil {
++			t.Fatal(e)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("server never saw early bytes")
++	}
+ }
++
++func TestUpgradeDialCancellation(t *testing.T) {
++	for _, mode := range []string{"blocked-write", "blocked-reply", "delivered", "early-data"} {
++		t.Run(mode, func(t *testing.T) {
++			client, peer := stdnet.Pipe()
++			defer client.Close()
++			defer peer.Close()
++			peer.SetDeadline(time.Now().Add(3 * time.Second))
++			d := &closedPeerDialer{Conn: client}
++			internet.UseAlternativeSystemDialer(internet.WithAdapter(d))
++			defer internet.UseAlternativeSystemDialer(nil)
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			settings := &Config{}
++			if mode == "early-data" {
++				settings.Ed = 64
++			}
++			cfg := &internet.MemoryStreamConfig{ProtocolName: "httpupgrade", ProtocolSettings: settings}
++			type outcome struct {
++				conn stat.Connection
++				err  error
++			}
++			result := make(chan outcome, 1)
++			go func() {
++				conn, err := Dial(ctx, net.TCPDestination(net.LocalHostIP, 443), cfg)
++				result <- outcome{conn, err}
++			}()
++			if mode == "blocked-write" {
++				// Read a single byte so the request writer remains blocked in net.Pipe.
++				if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				req, err := http.ReadRequest(bufio.NewReader(peer))
++				if err != nil {
++					t.Fatal(err)
++				}
++				req.Body.Close()
++			}
++			if mode == "delivered" {
++				if _, err := io.WriteString(peer, upgradeResponse); err != nil {
++					t.Fatal(err)
++				}
++			}
++			blocked := mode == "blocked-write" || mode == "blocked-reply"
++			if blocked {
++				cancel()
++			}
++			var got outcome
++			select {
++			case got = <-result:
++			case <-time.After(time.Second):
++				t.Fatal("dial did not return")
++			}
++			if blocked {
++				if got.err == nil || got.conn != nil || !d.closed.Load() {
++					t.Fatal("canceled handshake did not close its socket")
++				}
++				return
++			}
++			if got.err != nil {
++				t.Fatal(got.err)
++			}
++			defer got.conn.Close()
++			cancel()
++			data := "after"
++			if mode == "early-data" {
++				data = upgradeResponse + data
++			}
++			go io.WriteString(peer, data)
++			b := make([]byte, 5)
++			if _, err := io.ReadFull(got.conn, b); err != nil || string(b) != "after" {
++				t.Fatalf("cancel reached a delivered connection: %v", err)
++			}
++		})
++	}
++}
+--- a/transport/internet/httpupgrade/hub.go
++++ b/transport/internet/httpupgrade/hub.go
+@@ -5,6 +5,7 @@
+ 	"context"
+ 	"crypto/tls"
+ 	"io"
++	"math"
+ 	"net/http"
+ 	"strings"
+ 	"time"
+@@ -48,7 +49,8 @@
+ 	// timeout and header limit are the same as websocket
+ 	conn.SetReadDeadline(time.Now().Add(time.Second * 4))
+ 	defer conn.SetReadDeadline(time.Time{})
+-	connReader := bufio.NewReader(io.LimitReader(conn, 12288))
++	header := &io.LimitedReader{R: conn, N: 12288}
++	connReader := bufio.NewReader(header)
+ 
+ 	req, err := http.ReadRequest(connReader)
+ 	if err != nil {
+@@ -93,6 +95,12 @@
+ 	}
+ 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
+ 
++	if connReader.Buffered() != 0 {
++		// Early data may arrive in the same read as the request. Keep it
++		// and lift the header-only limit for the upgraded byte stream.
++		header.N = math.MaxInt64
++		conn = &ConnRF{Conn: conn, reader: connReader}
++	}
+ 	return stat.Connection(newConnection(conn, remoteAddr)), nil
+ }
+ 
+--- a/transport/internet/memory_settings.go
++++ b/transport/internet/memory_settings.go
+@@ -1,6 +1,9 @@
+ package internet
+ 
+ import (
++	"io"
++	"sync"
++
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/transport/internet/finalmask"
+ )
+@@ -17,8 +20,47 @@
+ 	QuicParams       *QuicParams
+ 	SocketSettings   *SocketConfig
+ 	DownloadSettings *MemoryStreamConfig
++
++	clientMu      sync.Mutex
++	clients       map[net.Destination]io.Closer
++	clientsClosed bool
+ }
+ 
++// DialerClient serializes client creation with shutdown for this outbound only.
++// The callback must not wait for a network connection while holding the lock.
++func (s *MemoryStreamConfig) DialerClient(dest net.Destination, reuseOrCreate func(io.Closer) (io.Closer, error)) (io.Closer, error) {
++	s.clientMu.Lock()
++	defer s.clientMu.Unlock()
++	if s.clientsClosed {
++		return nil, io.ErrClosedPipe
++	}
++	client, err := reuseOrCreate(s.clients[dest])
++	if err != nil {
++		return nil, err
++	}
++	if s.clients == nil {
++		s.clients = make(map[net.Destination]io.Closer)
++	}
++	s.clients[dest] = client
++	return client, nil
++}
++
++// CloseDialerClients also fences late dials from in-flight requests, even when
++// this outbound had not yet created its first client.
++func (s *MemoryStreamConfig) CloseDialerClients() {
++	if s == nil {
++		return
++	}
++	s.clientMu.Lock()
++	s.clientsClosed = true
++	clients := s.clients
++	s.clients = nil
++	s.clientMu.Unlock()
++	for _, client := range clients {
++		client.Close()
++	}
++}
++
+ // ToMemoryStreamConfig converts a StreamConfig to MemoryStreamConfig. It returns a default non-nil MemoryStreamConfig for nil input.
+ func ToMemoryStreamConfig(s *StreamConfig) (*MemoryStreamConfig, error) {
+ 	ets, err := s.GetEffectiveTransportSettings()
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -8,10 +8,13 @@
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"os"
++	"runtime"
+ 	"slices"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
++	"weak"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -45,100 +48,144 @@
+ 	return root, nil
+ }
+ 
+-// BuildCertificates builds a list of TLS certificates from proto definition.
++// BuildCertificates returns a point-in-time list. Returning a live slice would
++// let reloads race with its callers. GetTLSConfig retains the live sources.
+ func (c *Config) BuildCertificates() []*tls.Certificate {
+ 	certs := make([]*tls.Certificate, 0, len(c.Certificate))
+ 	for _, entry := range c.Certificate {
+-		if entry.Usage != Certificate_ENCIPHERMENT {
+-			continue
+-		}
+-		getX509KeyPair := func() *tls.Certificate {
+-			keyPair, err := tls.X509KeyPair(entry.Certificate, entry.Key)
+-			if err != nil {
+-				errors.LogWarningInner(context.Background(), err, "ignoring invalid X509 key pair")
+-				return nil
++		if entry.Usage == Certificate_ENCIPHERMENT {
++			if pair := parseKeyPair(entry); pair != nil {
++				certs = append(certs, pair)
+ 			}
+-			keyPair.Leaf, err = x509.ParseCertificate(keyPair.Certificate[0])
+-			if err != nil {
+-				errors.LogWarningInner(context.Background(), err, "ignoring invalid certificate")
+-				return nil
+-			}
+-			return &keyPair
+ 		}
+-		if keyPair := getX509KeyPair(); keyPair != nil {
+-			certs = append(certs, keyPair)
+-		} else {
++	}
++	return certs
++}
++
++func parseKeyPair(entry *Certificate) *tls.Certificate {
++	pair, err := tls.X509KeyPair(entry.Certificate, entry.Key)
++	if err != nil {
++		errors.LogWarningInner(context.Background(), err, "ignoring invalid X509 key pair")
++		return nil
++	}
++	if pair.Leaf == nil {
++		pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0])
++		if err != nil {
++			errors.LogWarningInner(context.Background(), err, "ignoring invalid certificate")
++			return nil
++		}
++	}
++	return &pair
++}
++
++// Neither the original protobuf (often shared by multiple dials) nor a
++// certificate already handed to crypto/tls may be modified.
++type certificateSnapshot struct {
++	raw  *Certificate
++	pair *tls.Certificate
++}
++
++type certificateSource struct {
++	current atomic.Pointer[certificateSnapshot]
++}
++
++func (c *Config) certificateSources(usage Certificate_Usage) []*certificateSource {
++	var sources []*certificateSource
++	for _, entry := range c.Certificate {
++		if entry.Usage != usage {
+ 			continue
+ 		}
+-		index := len(certs) - 1
+-		setupOcspTicker(entry, func(isReloaded, isOcspstapling bool) {
+-			cert := certs[index]
+-			if isReloaded {
+-				if newKeyPair := getX509KeyPair(); newKeyPair != nil {
+-					cert = newKeyPair
+-				} else {
+-					return
+-				}
+-			}
+-			if isOcspstapling {
+-				if newOCSPData, err := ocsp.GetOCSPForCert(cert.Certificate); err != nil {
+-					errors.LogWarningInner(context.Background(), err, "ignoring invalid OCSP")
+-				} else if string(newOCSPData) != string(cert.OCSPStaple) {
+-					cert.OCSPStaple = newOCSPData
+-				}
+-			}
+-			certs[index] = cert
+-		})
++		pair := parseKeyPair(entry)
++		if pair == nil && usage != Certificate_AUTHORITY_ISSUE {
++			continue
++		}
++		source := new(certificateSource)
++		source.current.Store(&certificateSnapshot{entry, pair})
++		sources = append(sources, source)
+ 	}
+-	return certs
++	return sources
+ }
+ 
+-func setupOcspTicker(entry *Certificate, callback func(isReloaded, isOcspstapling bool)) {
+-	go func() {
+-		if entry.OneTimeLoading {
++// Begin watching before the first handshake, so an idle server also picks up
++// rotations. The timer holds only a weak reference back to its source. Stop it
++// on collection as well, without retaining discarded configs for a whole tick.
++func (s *certificateSource) start() {
++	entry := s.current.Load().raw
++	files := entry.CertificatePath != "" && entry.KeyPath != ""
++	staple := entry.OcspStapling != 0 && entry.Usage == Certificate_ENCIPHERMENT
++	if entry.OneTimeLoading || (!files && !staple) {
++		return
++	}
++	interval := time.Hour
++	if seconds := entry.OcspStapling; seconds > 0 && seconds <= uint64((1<<63-1)/time.Second) {
++		interval = time.Duration(seconds) * time.Second
++	}
++	timer := new(atomic.Pointer[time.Timer])
++	runtime.AddCleanup(s, func(timer *atomic.Pointer[time.Timer]) {
++		if t := timer.Load(); t != nil {
++			t.Stop()
++		}
++	}, timer)
++	go refreshCertificate(weak.Make(s), interval, timer)
++}
++
++func refreshCertificate(owner weak.Pointer[certificateSource], interval time.Duration, timer *atomic.Pointer[time.Timer]) {
++	s := owner.Value()
++	if s == nil {
++		return
++	}
++	s.refresh(ocsp.GetOCSPForCert)
++	timer.Store(time.AfterFunc(interval, func() { refreshCertificate(owner, interval, timer) }))
++	runtime.KeepAlive(s) // cleanup must not miss the newly scheduled timer
++}
++
++// One writer per source. File access, parsing and OCSP never block handshakes.
++// Failed updates leave the last good pair intact and are retried next tick.
++func (s *certificateSource) refresh(fetch func([][]byte) ([]byte, error)) {
++	old := s.current.Load()
++	entry, pair := old.raw, old.pair
++	if entry.CertificatePath != "" && entry.KeyPath != "" {
++		pem, err := filesystem.ReadCert(entry.CertificatePath)
++		if err != nil {
++			errors.LogErrorInner(context.Background(), err, "failed to read certificate")
+ 			return
+ 		}
+-		var isOcspstapling bool
+-		hotReloadCertInterval := uint64(3600)
+-		if entry.OcspStapling != 0 {
+-			hotReloadCertInterval = entry.OcspStapling
+-			isOcspstapling = true
++		key, err := filesystem.ReadCert(entry.KeyPath)
++		if err != nil {
++			errors.LogErrorInner(context.Background(), err, "failed to read key")
++			return
+ 		}
+-		t := time.NewTicker(time.Duration(hotReloadCertInterval) * time.Second)
+-		for {
+-			var isReloaded bool
+-			if entry.CertificatePath != "" && entry.KeyPath != "" {
+-				newCert, err := filesystem.ReadCert(entry.CertificatePath)
+-				if err != nil {
+-					errors.LogErrorInner(context.Background(), err, "failed to parse certificate")
+-					return
+-				}
+-				newKey, err := filesystem.ReadCert(entry.KeyPath)
+-				if err != nil {
+-					errors.LogErrorInner(context.Background(), err, "failed to parse key")
+-					return
+-				}
+-				if string(newCert) != string(entry.Certificate) || string(newKey) != string(entry.Key) {
+-					entry.Certificate = newCert
+-					entry.Key = newKey
+-					isReloaded = true
+-				}
++		if !bytes.Equal(pem, entry.Certificate) || !bytes.Equal(key, entry.Key) {
++			entry = &Certificate{
++				Certificate: pem, Key: key, Usage: entry.Usage, BuildChain: entry.BuildChain,
++				CertificatePath: entry.CertificatePath, KeyPath: entry.KeyPath, OcspStapling: entry.OcspStapling,
+ 			}
+-			callback(isReloaded, isOcspstapling)
+-			<-t.C
++			pair = parseKeyPair(entry)
++			now := time.Now()
++			if pair == nil || now.Before(pair.Leaf.NotBefore) || now.After(pair.Leaf.NotAfter) {
++				return
++			}
++			if entry.Usage == Certificate_AUTHORITY_ISSUE && !pair.Leaf.IsCA {
++				return
++			}
+ 		}
+-	}()
+-}
+-
+-func isCertificateExpired(c *tls.Certificate) bool {
+-	if c.Leaf == nil && len(c.Certificate) > 0 {
+-		if pc, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
+-			c.Leaf = pc
++	}
++	if entry.OcspStapling != 0 && entry.Usage == Certificate_ENCIPHERMENT {
++		if data, err := fetch(pair.Certificate); err != nil {
++			errors.LogWarningInner(context.Background(), err, "ignoring invalid OCSP")
++		} else if len(data) != 0 && !bytes.Equal(data, pair.OCSPStaple) {
++			next := *pair
++			next.OCSPStaple = data
++			pair = &next
+ 		}
+ 	}
++	if pair != old.pair {
++		s.current.Store(&certificateSnapshot{entry, pair})
++	}
++}
+ 
+-	// If leaf is not there, the certificate is probably not used yet. We trust user to provide a valid certificate.
+-	return c.Leaf != nil && c.Leaf.NotAfter.Before(time.Now().Add(time.Minute*2))
++func isCertificateExpired(c *tls.Certificate) bool {
++	return c.Leaf == nil || c.Leaf.NotAfter.Before(time.Now().Add(time.Minute*2))
+ }
+ 
+ func issueCertificate(rawCA *Certificate, domain string) (*tls.Certificate, error) {
+@@ -158,105 +205,73 @@
+ 	return &cert, err
+ }
+ 
+-func (c *Config) getCustomCA() []*Certificate {
+-	certs := make([]*Certificate, 0, len(c.Certificate))
+-	for _, certificate := range c.Certificate {
+-		if certificate.Usage == Certificate_AUTHORITY_ISSUE {
+-			certs = append(certs, certificate)
+-			setupOcspTicker(certificate, func(isReloaded, isOcspstapling bool) {})
+-		}
++func getGetCertificateFunc(ca []*certificateSource) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
++	// crypto/tls also reads Config.Certificates outside this callback. Keep
++	// issued leaves private and invalidate them when their signer rotates.
++	type issued struct {
++		cert   *tls.Certificate
++		source *certificateSource
++		signer *certificateSnapshot
+ 	}
+-	return certs
+-}
+-
+-func getGetCertificateFunc(c *tls.Config, ca []*Certificate) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+-	var access sync.RWMutex
+-
++	var access sync.Mutex
++	cache := make(map[string]issued)
+ 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+ 		domain := hello.ServerName
+-		certExpired := false
+-
+-		access.RLock()
+-		certificate, found := c.NameToCertificate[domain]
+-		access.RUnlock()
+-
+-		if found {
+-			if !isCertificateExpired(certificate) {
+-				return certificate, nil
++		access.Lock()
++		if hit, ok := cache[domain]; ok {
++			if hit.source.current.Load() == hit.signer && !isCertificateExpired(hit.cert) {
++				access.Unlock()
++				return hit.cert, nil
+ 			}
+-			certExpired = true
+-		}
+-
+-		if certExpired {
+-			newCerts := make([]tls.Certificate, 0, len(c.Certificates))
+-
+-			access.Lock()
+-			for _, certificate := range c.Certificates {
+-				if !isCertificateExpired(&certificate) {
+-					newCerts = append(newCerts, certificate)
+-				} else if certificate.Leaf != nil {
+-					expTime := certificate.Leaf.NotAfter.Format(time.RFC3339)
+-					errors.LogInfo(context.Background(), "old certificate for ", domain, " (expire on ", expTime, ") discarded")
++			for name, item := range cache {
++				if item.source.current.Load() != item.signer || isCertificateExpired(item.cert) {
++					delete(cache, name)
+ 				}
+ 			}
+-
+-			c.Certificates = newCerts
+-			access.Unlock()
+ 		}
++		access.Unlock()
+ 
+-		var issuedCertificate *tls.Certificate
+-
+-		// Create a new certificate from existing CA if possible
+-		for _, rawCert := range ca {
+-			if rawCert.Usage == Certificate_AUTHORITY_ISSUE {
+-				newCert, err := issueCertificate(rawCert, domain)
+-				if err != nil {
+-					errors.LogInfoInner(context.Background(), err, "failed to issue new certificate for ", domain)
+-					continue
+-				}
+-				parsed, err := x509.ParseCertificate(newCert.Certificate[0])
+-				if err == nil {
+-					newCert.Leaf = parsed
+-					expTime := parsed.NotAfter.Format(time.RFC3339)
+-					errors.LogInfo(context.Background(), "new certificate for ", domain, " (expire on ", expTime, ") issued")
+-				} else {
+-					errors.LogInfoInner(context.Background(), err, "failed to parse new certificate for ", domain)
+-				}
+-
+-				access.Lock()
+-				c.Certificates = append(c.Certificates, *newCert)
+-				issuedCertificate = &c.Certificates[len(c.Certificates)-1]
+-				access.Unlock()
+-				break
++		for _, source := range ca {
++			signer := source.current.Load()
++			if signer.pair == nil {
++				continue
+ 			}
+-		}
+-
+-		if issuedCertificate == nil {
+-			return nil, errors.New("failed to create a new certificate for ", domain)
++			newCert, err := issueCertificate(signer.raw, domain)
++			if err != nil {
++				errors.LogInfoInner(context.Background(), err, "failed to issue new certificate for ", domain)
++				continue
++			}
++			parsed, err := x509.ParseCertificate(newCert.Certificate[0])
++			if err != nil {
++				continue
++			}
++			newCert.Leaf = parsed
++			access.Lock()
++			if source.current.Load() == signer {
++				cache[domain] = issued{newCert, source, signer}
++			}
++			access.Unlock()
++			return newCert, nil
+ 		}
+-
+-		access.Lock()
+-		c.BuildNameToCertificate()
+-		access.Unlock()
+-
+-		return issuedCertificate, nil
++		return nil, errors.New("failed to create a new certificate for ", domain)
+ 	}
+ }
+ 
+-func getNewGetCertificateFunc(certs []*tls.Certificate, rejectUnknownSNI bool) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
++func getNewGetCertificateFunc(certs []*certificateSource, rejectUnknownSNI bool) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+ 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+ 		if len(certs) == 0 {
+ 			return nil, errNoCertificates
+ 		}
+ 		sni := strings.ToLower(hello.ServerName)
+ 		if !rejectUnknownSNI && (len(certs) == 1 || sni == "") {
+-			return certs[0], nil
++			return certs[0].current.Load().pair, nil
+ 		}
+ 		gsni := "*"
+ 		if index := strings.IndexByte(sni, '.'); index != -1 {
+ 			gsni += sni[index:]
+ 		}
+-		for _, keyPair := range certs {
++		for _, source := range certs {
++			keyPair := source.current.Load().pair
+ 			if keyPair.Leaf.Subject.CommonName == sni || keyPair.Leaf.Subject.CommonName == gsni {
+ 				return keyPair, nil
+ 			}
+@@ -269,7 +284,7 @@
+ 		if rejectUnknownSNI {
+ 			return nil, errNoCertificates
+ 		}
+-		return certs[0], nil
++		return certs[0].current.Load().pair, nil
+ 	}
+ }
+ 
+@@ -407,12 +422,16 @@
+ 		opt(config)
+ 	}
+ 
+-	caCerts := c.getCustomCA()
+-	if len(caCerts) > 0 {
+-		config.GetCertificate = getGetCertificateFunc(config, caCerts)
++	sources := c.certificateSources(Certificate_AUTHORITY_ISSUE)
++	if len(sources) > 0 {
++		config.GetCertificate = getGetCertificateFunc(sources)
+ 	} else {
+-		config.GetCertificate = getNewGetCertificateFunc(c.BuildCertificates(), c.RejectUnknownSni)
++		sources = c.certificateSources(Certificate_ENCIPHERMENT)
++		config.GetCertificate = getNewGetCertificateFunc(sources, c.RejectUnknownSni)
+ 	}
++	for _, source := range sources {
++		source.start()
++	}
+ 
+ 	if sn := c.parseServerName(); len(sn) > 0 {
+ 		config.ServerName = sn
+--- a/transport/internet/tls/pin_test.go
++++ b/transport/internet/tls/pin_test.go
+@@ -1,11 +1,17 @@
+ package tls
+ 
+ import (
++	"bytes"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"encoding/hex"
+ 	"encoding/pem"
++	"io"
++	"os"
++	"path/filepath"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/xtls/xray-core/common"
+@@ -151,3 +157,150 @@
+ 		t.Fatal("expected to fail verifying leaf cert with incorrect pinned CA hash, but got no error")
+ 	}
+ }
++
++func TestCertificateIdleFirstHandshake(t *testing.T) {
++	old, _ := cert.MustGenerate(nil, cert.CommonName("old.invalid"))
++	fresh, _ := cert.MustGenerate(nil, cert.CommonName("fresh.invalid"))
++	entry, next := ParseCertificate(old), ParseCertificate(fresh)
++	dir := t.TempDir()
++	entry.CertificatePath = filepath.Join(dir, "cert.pem")
++	entry.KeyPath = filepath.Join(dir, "key.pem")
++	for path, data := range map[string][]byte{entry.CertificatePath: next.Certificate, entry.KeyPath: next.Key} {
++		if err := os.WriteFile(path, data, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	c := (&Config{Certificate: []*Certificate{entry}}).GetTLSConfig()
++	// No earlier call to GetCertificate may be needed to initiate a reload.
++	time.Sleep(200 * time.Millisecond)
++	first, err := c.GetCertificate(&tls.ClientHelloInfo{})
++	if err != nil || first.Leaf.Subject.CommonName != "fresh.invalid" {
++		t.Fatalf("first handshake still used the pre-rotation certificate: %v", err)
++	}
++}
++
++// Drive refreshes directly so the test can stop between the two file writes,
++// without using wall-clock sleeps or contacting a responder.
++func TestCertificateReloadSnapshots(t *testing.T) {
++	create := func(name string) *Certificate {
++		c, _ := cert.MustGenerate(nil, cert.CommonName(name))
++		return ParseCertificate(c)
++	}
++	first, second := create("one.invalid"), create("two.invalid")
++	d := t.TempDir()
++	first.CertificatePath = filepath.Join(d, "cert.pem")
++	first.KeyPath = filepath.Join(d, "key.pem")
++	first.OcspStapling = 1
++	config := &Config{Certificate: []*Certificate{first, create("other.invalid")}}
++	sources := config.certificateSources(Certificate_ENCIPHERMENT)
++	s := sources[0]
++	choose := getNewGetCertificateFunc(sources, true)
++	initial := s.current.Load()
++	write := func(path string, data []byte) {
++		t.Helper()
++		if err := os.WriteFile(path, data, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	fetch := func(_ [][]byte) ([]byte, error) { return []byte("first"), nil }
++	s.refresh(fetch) // missing files
++	write(first.CertificatePath, second.Certificate)
++	write(first.KeyPath, first.Key)
++	s.refresh(fetch) // pair from two editions
++	write(first.KeyPath, []byte("partial"))
++	s.refresh(fetch)
++	if s.current.Load() != initial {
++		t.Fatal("a failed reload replaced the usable pair")
++	}
++
++	var wg sync.WaitGroup
++	for range 4 {
++		wg.Go(func() {
++			for range 300 {
++				pair, err := choose(&tls.ClientHelloInfo{ServerName: "other.invalid"})
++				if err != nil || pair.Leaf.Subject.CommonName != "other.invalid" {
++					t.Error("sibling certificate changed")
++					return
++				}
++				snap := s.current.Load()
++				if snap.pair.Leaf.Subject.CommonName == "two.invalid" && !bytes.Equal(snap.raw.Key, second.Key) {
++					t.Error("mismatched key and certificate snapshot")
++					return
++				}
++				_ = len(snap.pair.OCSPStaple)
++			}
++		})
++	}
++	write(first.KeyPath, second.Key)
++	s.refresh(fetch)
++	rotated := s.current.Load()
++	if rotated == initial || rotated.pair.Leaf.Subject.CommonName != "two.invalid" || string(rotated.pair.OCSPStaple) != "first" {
++		t.Fatal("failed to recover after repairing the key")
++	}
++	s.refresh(func(_ [][]byte) ([]byte, error) { return nil, io.ErrUnexpectedEOF })
++	if s.current.Load() != rotated {
++		t.Fatal("failed OCSP refresh discarded previous state")
++	}
++	s.refresh(func(_ [][]byte) ([]byte, error) { return []byte("next"), nil })
++	wg.Wait()
++	if string(rotated.pair.OCSPStaple) != "first" || string(s.current.Load().pair.OCSPStaple) != "next" {
++		t.Fatal("OCSP refresh affected a certificate in use")
++	}
++	if config.BuildCertificates()[0].Leaf.Subject.CommonName != "one.invalid" || initial.pair.Leaf.Subject.CommonName != "one.invalid" {
++		t.Fatal("reload changed the protobuf or an existing handshake")
++	}
++	if _, err := choose(&tls.ClientHelloInfo{ServerName: "one.invalid"}); err == nil {
++		t.Fatal("old SNI matched after rotation")
++	}
++}
++
++func TestCertificateSignerRotation(t *testing.T) {
++	authority := func(name string) *Certificate {
++		c, _ := cert.MustGenerate(nil, cert.CommonName(name), cert.Authority(true), cert.KeyUsage(x509.KeyUsageCertSign))
++		e := ParseCertificate(c)
++		e.Usage = Certificate_AUTHORITY_ISSUE
++		e.BuildChain = true
++		return e
++	}
++	a, b := authority("old"), authority("new")
++	d := t.TempDir()
++	a.CertificatePath = filepath.Join(d, "ca.pem")
++	a.KeyPath = filepath.Join(d, "ca.key")
++	c := &Config{Certificate: []*Certificate{a}}
++	sources := c.certificateSources(Certificate_AUTHORITY_ISSUE)
++	s := sources[0]
++	get := getGetCertificateFunc(sources)
++	hello := &tls.ClientHelloInfo{ServerName: "site.invalid"}
++	before, err := get(hello)
++	if err != nil || before.Leaf.Issuer.CommonName != "old" {
++		t.Fatalf("initial issue: %v", err)
++	}
++	for path, data := range map[string][]byte{a.CertificatePath: b.Certificate, a.KeyPath: b.Key} {
++		if err := os.WriteFile(path, data, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var wg sync.WaitGroup
++	for range 6 {
++		wg.Go(func() {
++			for range 36 {
++				leaf, err := get(hello)
++				if err != nil || len(leaf.Certificate) != 2 {
++					t.Error("incomplete chain")
++					return
++				}
++				parent, err := x509.ParseCertificate(leaf.Certificate[1])
++				if err != nil || leaf.Leaf.CheckSignatureFrom(parent) != nil {
++					t.Error("chain used a mismatched CA")
++					return
++				}
++			}
++		})
++	}
++	s.refresh(nil)
++	wg.Wait()
++	after, err := get(hello)
++	if err != nil || after.Leaf.Issuer.CommonName != "new" || before.Leaf.Issuer.CommonName != "old" {
++		t.Fatal("cached leaf survived CA rotation or previous snapshot changed")
++	}
 +}

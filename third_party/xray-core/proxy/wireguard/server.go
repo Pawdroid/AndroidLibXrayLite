@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -43,10 +42,12 @@ type Server struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
-	tun   tun.Device
-	stack *stack.Stack
-	dev   *device.Device
-	mu    sync.Mutex
+	localAddresses []netip.Addr
+	tun            tun.Device
+	stack          *stack.Stack
+	dev            *device.Device
+	closed         bool
+	mu             sync.Mutex
 
 	pub   [32]byte
 	users *sync.Map
@@ -95,12 +96,10 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		return nil, err
 	}
 
-	tun, _, stack, err := CreateNetTUN(localAddresses, nil, int(conf.Mtu), false)
+	pri, err := ParseKey(conf.SecretKey)
 	if err != nil {
 		return nil, err
 	}
-
-	pri := common.Must2(ParseKey(conf.SecretKey))
 	var pub [32]byte
 	curve25519.ScalarBaseMult(&pub, pri)
 
@@ -111,6 +110,10 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 			return nil, err
 		}
 		users.Store(user.Account.(*MemoryAccount).Pub, user)
+	}
+	tun, _, stack, err := CreateNetTUN(localAddresses, nil, int(conf.Mtu), false)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Server{
@@ -126,8 +129,9 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		uplinkCounter:   uplinkCounter,
 		downlinkCounter: downlinkCounter,
 
-		tun:   tun,
-		stack: stack,
+		localAddresses: localAddresses,
+		tun:            tun,
+		stack:          stack,
 
 		pub:   pub,
 		users: users,
@@ -236,10 +240,10 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	if s.dev != nil {
 		s.dev.Close()
 		s.dev = nil
-		s.tun = nil
 	} else if s.tun != nil {
 		s.tun.Close()
 		s.tun = nil
@@ -251,11 +255,21 @@ func (s *Server) Close() error {
 func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("closed")
+	}
 	if s.dev != nil {
-		return nil
+		return s.dev.Up()
 	}
 	if s.src.Address.Family().IsDomain() {
 		return errors.New("address is domain")
+	}
+	if s.tun == nil {
+		var err error
+		s.tun, _, s.stack, err = CreateNetTUN(s.localAddresses, nil, int(s.conf.Mtu), false)
+		if err != nil {
+			return err
+		}
 	}
 	listenFunc := func() (net.PacketConn, error) {
 		pktConn, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: s.src.Address.IP(), Port: int(s.src.Port)}, s.streamSettings.SocketSettings)
@@ -297,6 +311,7 @@ func (s *Server) Start() error {
 		},
 	}
 	dev := device.NewDevice(s.tun, bind, logger)
+	s.tun = nil
 	var cfg strings.Builder
 	cfg.WriteString("private_key=" + s.conf.SecretKey + "\n")
 	s.users.Range(func(key, value any) bool {
@@ -313,17 +328,14 @@ func (s *Server) Start() error {
 		}
 		return true
 	})
-	err := dev.IpcSet(cfg.String())
-	if err != nil {
-		return err
-	}
-	err = dev.Up()
-	if err != nil {
+	if err := dev.IpcSet(cfg.String()); err != nil {
+		dev.Close()
+		s.stack = nil
 		return err
 	}
 	s.dev = dev
 	createForwarder(s.stack, s.HandleConnection)
-	return nil
+	return dev.Up()
 }
 
 func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
